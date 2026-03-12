@@ -40,8 +40,8 @@ async function readFromLaunchJson(): Promise<string | null> {
     const configurations = launchConfig.get<any[]>('configurations', []);
 
     for (const config of configurations) {
-        // Check cortex-debug and cppdbg configurations
-        if (config.type === 'cortex-debug' || config.type === 'cppdbg') {
+        // Check cortex-debug, cppdbg, and platformio configurations
+        if (config.type === 'cortex-debug' || config.type === 'cppdbg' || config.type === 'platformio-debug') {
             const exe: string | undefined = config.executable || config.program;
             if (exe) {
                 const resolved = resolveVariables(exe, workspaceFolder);
@@ -56,16 +56,32 @@ async function readFromLaunchJson(): Promise<string | null> {
 }
 
 /**
- * Search workspace for .elf files in common STM32 build output directories.
+ * Search workspace for ELF files in common build output directories.
+ * Supports .elf, .axf (Keil), .out (IAR) — all are ELF format.
  * Picks the most recently modified one.
  */
 async function searchForElfFiles(): Promise<string | null> {
     const patterns = [
+        // CMake
         '**/build/**/*.elf',
         '**/cmake-build-*/**/*.elf',
+        // STM32CubeIDE
         '**/Debug/**/*.elf',
         '**/Release/**/*.elf',
+        // PlatformIO
+        '**/.pio/build/**/*.elf',
+        // Keil MDK (.axf is ELF format)
+        '**/Objects/**/*.axf',
+        '**/Listings/**/*.axf',
+        // IAR (.out is ELF format)
+        '**/Debug/Exe/**/*.out',
+        '**/Release/Exe/**/*.out',
+        // Meson
+        '**/builddir/**/*.elf',
+        // Generic
         '**/out/**/*.elf',
+        '**/output/**/*.elf',
+        '**/bin/**/*.elf',
     ];
 
     let bestPath: string | null = null;
