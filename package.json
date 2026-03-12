@@ -1,14 +1,26 @@
 {
-  "name": "livewatch",
-  "displayName": "Live Watch",
-  "description": "Keil-style live variable watch for STM32 via OpenOCD",
+  "name": "arm-livewatch",
+  "displayName": "ARM LiveWatch",
+  "description": "Real-time variable watch for ARM Cortex-M microcontrollers via OpenOCD, like Keil's Live Watch",
   "version": "0.1.0",
-  "publisher": "huorui",
+  "publisher": "misaka21",
+  "icon": "icon.png",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/huorui/vscode-livewatch"
+    "url": "https://github.com/misaka21/ARM_livewatch"
   },
+  "keywords": [
+    "arm",
+    "cortex-m",
+    "stm32",
+    "openocd",
+    "embedded",
+    "live watch",
+    "debug",
+    "mcu",
+    "gdb"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -22,7 +34,7 @@
       "panel": [
         {
           "id": "livewatch-panel",
-          "title": "Live Watch",
+          "title": "ARM LiveWatch",
           "icon": "$(eye)"
         }
       ]
@@ -32,7 +44,7 @@
         {
           "type": "webview",
           "id": "livewatch.watchView",
-          "name": "Live Watch"
+          "name": "ARM LiveWatch"
         }
       ]
     },
@@ -41,41 +53,41 @@
         "command": "livewatch.addWatch",
         "title": "Add Watch Variable",
         "icon": "$(add)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       },
       {
         "command": "livewatch.removeWatch",
         "title": "Remove Watch Variable",
         "icon": "$(trash)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       },
       {
         "command": "livewatch.pausePolling",
         "title": "Pause Polling",
         "icon": "$(debug-pause)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       },
       {
         "command": "livewatch.resumePolling",
         "title": "Resume Polling",
         "icon": "$(debug-start)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       },
       {
         "command": "livewatch.clearAll",
         "title": "Clear All Watches",
         "icon": "$(clear-all)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       },
       {
         "command": "livewatch.refreshSymbols",
         "title": "Re-resolve All Symbols",
         "icon": "$(refresh)",
-        "category": "Live Watch"
+        "category": "ARM LiveWatch"
       }
     ],
     "configuration": {
-      "title": "Live Watch",
+      "title": "ARM LiveWatch",
       "properties": {
         "livewatch.elfPath": {
           "type": "string",
