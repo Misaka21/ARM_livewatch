@@ -11,12 +11,15 @@ import * as net from 'net';
  * does not flood VSCode Debug Console.
  */
 export class OpenOcdTclClient {
+    private static readonly COMMAND_TIMEOUT_MS = 3000;
     private socket: net.Socket | null = null;
     private host: string;
     private port: number;
     private connected: boolean = false;
     private pendingResolve: ((value: string) => void) | null = null;
     private pendingReject: ((reason: Error) => void) | null = null;
+    private pendingCommand: string | null = null;
+    private pendingTimer: ReturnType<typeof setTimeout> | null = null;
     private recvBuffer: string = '';
     private commandQueue: Array<{
         cmd: string;
@@ -85,27 +88,19 @@ export class OpenOcdTclClient {
 
             socket.on('data', (data: string) => {
                 this.recvBuffer += data;
-                const eom = this.recvBuffer.indexOf('\x1a');
-                if (eom !== -1) {
+                let eom = this.recvBuffer.indexOf('\x1a');
+                while (eom !== -1) {
                     const response = this.recvBuffer.substring(0, eom);
                     this.recvBuffer = this.recvBuffer.substring(eom + 1);
-                    if (this.pendingResolve) {
-                        const res = this.pendingResolve;
-                        this.pendingResolve = null;
-                        this.pendingReject = null;
-                        res(response);
-                    }
-                    this.busy = false;
-                    this.drainQueue();
+                    this.resolvePendingCommand(response);
+                    eom = this.recvBuffer.indexOf('\x1a');
                 }
             });
 
             socket.on('error', (err) => {
                 this.connected = false;
                 if (this.pendingReject) {
-                    this.pendingReject(err);
-                    this.pendingResolve = null;
-                    this.pendingReject = null;
+                    this.rejectPendingCommand(err);
                 }
                 safeReject(new Error(`Failed to connect to OpenOCD at ${this.endpoint}: ${err.message}`));
             });
@@ -114,9 +109,7 @@ export class OpenOcdTclClient {
                 this.connected = false;
                 this.socket = null;
                 if (this.pendingReject) {
-                    this.pendingReject(new Error('Connection closed'));
-                    this.pendingResolve = null;
-                    this.pendingReject = null;
+                    this.rejectPendingCommand(new Error('Connection closed'));
                 }
                 // Reject all queued commands
                 for (const item of this.commandQueue) {
@@ -145,6 +138,8 @@ export class OpenOcdTclClient {
         this.recvBuffer = '';
         this.pendingResolve = null;
         this.pendingReject = null;
+        this.pendingCommand = null;
+        this.clearPendingTimer();
         this.commandQueue = [];
         this.busy = false;
         this.commandStyle = 'unknown';
@@ -225,9 +220,55 @@ export class OpenOcdTclClient {
 
         const item = this.commandQueue.shift()!;
         this.busy = true;
+        this.pendingCommand = item.cmd;
         this.pendingResolve = item.resolve;
         this.pendingReject = item.reject;
+        this.pendingTimer = setTimeout(() => {
+            const message = this.pendingCommand
+                ? `OpenOCD command timed out after ${OpenOcdTclClient.COMMAND_TIMEOUT_MS} ms: ${this.pendingCommand}`
+                : `OpenOCD command timed out after ${OpenOcdTclClient.COMMAND_TIMEOUT_MS} ms`;
+            this.rejectPendingCommand(new Error(message));
+            this.disconnect();
+        }, OpenOcdTclClient.COMMAND_TIMEOUT_MS);
         this.socket.write(item.cmd + '\x1a');
+    }
+
+    private resolvePendingCommand(response: string): void {
+        if (!this.pendingResolve) {
+            return;
+        }
+        const resolve = this.pendingResolve;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        this.pendingCommand = null;
+        this.clearPendingTimer();
+        this.busy = false;
+        resolve(response);
+        this.drainQueue();
+    }
+
+    private rejectPendingCommand(err: Error): void {
+        if (!this.pendingReject) {
+            this.pendingResolve = null;
+            this.pendingCommand = null;
+            this.clearPendingTimer();
+            this.busy = false;
+            return;
+        }
+        const reject = this.pendingReject;
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        this.pendingCommand = null;
+        this.clearPendingTimer();
+        this.busy = false;
+        reject(err);
+    }
+
+    private clearPendingTimer(): void {
+        if (this.pendingTimer) {
+            clearTimeout(this.pendingTimer);
+            this.pendingTimer = null;
+        }
     }
 
     // ── Memory read/write helpers ──────────────────────────────
