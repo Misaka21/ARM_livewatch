@@ -78,6 +78,8 @@ export class LiveWatchService implements vscode.Disposable {
                 }
             })
         );
+
+        void this.ensureElfPath();
     }
 
     private savedVariables: string[] = [];
@@ -92,6 +94,7 @@ export class LiveWatchService implements vscode.Disposable {
         // STM32 CCM / DTCM-like regions used by some projects for heap
         { start: 0x10000000, end: 0x20000000 },
     ];
+    private elfResolutionIssue: string = '';
 
     onEvent(listener: (event: ServiceEvent) => void): void {
         this.listeners.push(listener);
@@ -122,8 +125,9 @@ export class LiveWatchService implements vscode.Disposable {
         );
         this.gdb.updateConfig(
             config.get('gdbPath', 'arm-none-eabi-gdb'),
-            config.get('elfPath', ''),
+            this.detectedElfPath,
         );
+        void this.ensureElfPath();
         // Restart polling with new interval
         if (this.pollTimer) {
             this.stopPolling();
@@ -132,7 +136,7 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     getElfPath(): string {
-        return vscode.workspace.getConfiguration('livewatch').get('elfPath', '') || this.detectedElfPath;
+        return this.detectedElfPath;
     }
 
     // ── Connection ─────────────────────────────────────────────
@@ -218,7 +222,8 @@ export class LiveWatchService implements vscode.Disposable {
         await this.ensureElfPath();
         const elfPath = this.getElfPath();
         if (!elfPath) {
-            addMessage = 'No ELF file found. Set livewatch.elfPath or add a cortex-debug launch config.';
+            addMessage = this.elfResolutionIssue ||
+                'No ELF file found. Set livewatch.elfPath explicitly.';
             node = this.makeErrorWatchNode(name, addMessage);
         } else {
             try {
@@ -274,22 +279,16 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     /**
-     * Auto-detect ELF path if not explicitly set.
-     * Checks launch.json cortex-debug config, then searches build directories.
+     * Resolve the active ELF path from explicit settings or safe auto-detect.
      */
     private async ensureElfPath(): Promise<void> {
-        const current = vscode.workspace.getConfiguration('livewatch').get<string>('elfPath', '');
-        if (current) { return; }
-
         const detected = await autoDetectElfPath();
-        if (detected) {
-            // Update GDB resolver with detected path (don't persist to settings — it's auto)
-            this.gdb.updateConfig(
-                vscode.workspace.getConfiguration('livewatch').get('gdbPath', 'arm-none-eabi-gdb'),
-                detected,
-            );
-            this.detectedElfPath = detected;
-        }
+        this.detectedElfPath = detected.path;
+        this.elfResolutionIssue = detected.message ?? '';
+        this.gdb.updateConfig(
+            vscode.workspace.getConfiguration('livewatch').get('gdbPath', 'arm-none-eabi-gdb'),
+            detected.path,
+        );
     }
 
     private detectedElfPath: string = '';
