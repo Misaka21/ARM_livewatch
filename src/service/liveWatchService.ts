@@ -56,6 +56,7 @@ export class LiveWatchService implements vscode.Disposable {
     constructor(context: vscode.ExtensionContext) {
         this.context = context;
         const config = vscode.workspace.getConfiguration('livewatch');
+        this.configureRamRegions(config, false);
         this.ocd = new OpenOcdTclClient(
             config.get('openocdHost', '127.0.0.1'),
             config.get('openocdPort', 6666),
@@ -88,13 +89,14 @@ export class LiveWatchService implements vscode.Disposable {
     private static readonly RECONNECT_MIN_MS = 1000;
     private static readonly RECONNECT_MAX_MS = 2000;
     private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
-    private static readonly RAM_REGIONS: Array<{ start: number; end: number }> = [
+    private static readonly DEFAULT_RAM_REGIONS: Array<{ start: number; end: number }> = [
         // STM32 SRAM
         { start: 0x20000000, end: 0x40000000 },
         // STM32 CCM / DTCM-like regions used by some projects for heap
         { start: 0x10000000, end: 0x20000000 },
     ];
     private elfResolutionIssue: string = '';
+    private ramRegions: Array<{ start: number; end: number }> = [...LiveWatchService.DEFAULT_RAM_REGIONS];
 
     onEvent(listener: (event: ServiceEvent) => void): void {
         this.listeners.push(listener);
@@ -119,6 +121,7 @@ export class LiveWatchService implements vscode.Disposable {
 
     private applyConfig(): void {
         const config = vscode.workspace.getConfiguration('livewatch');
+        this.configureRamRegions(config, true);
         this.ocd.updateConfig(
             config.get('openocdHost', '127.0.0.1'),
             config.get('openocdPort', 6666),
@@ -350,7 +353,8 @@ export class LiveWatchService implements vscode.Disposable {
                 `to non-RAM value ${this.formatHex(pointerValue)} ` +
                 `(ELF: ${this.getElfPath() || '<auto-detect failed>'}). ` +
                 'This usually means the running firmware does not match the ELF, ' +
-                'or the pointer has not been initialized yet.'
+                'or the pointer has not been initialized yet. ' +
+                'If your target uses non-default RAM ranges, set livewatch.ramRegions.'
             );
         }
         // Addresses from `ptype /o a->b` are offsets within the pointee object.
@@ -369,7 +373,7 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private isLikelyRamAddress(address: number): boolean {
-        for (const region of LiveWatchService.RAM_REGIONS) {
+        for (const region of this.ramRegions) {
             if (address >= region.start && address < region.end) {
                 return true;
             }
@@ -886,6 +890,70 @@ export class LiveWatchService implements vscode.Disposable {
     private saveWatchList(): void {
         const names = this.watchList.map(n => n.name);
         this.context.workspaceState.update('livewatch.variables', names);
+    }
+
+    private configureRamRegions(config: vscode.WorkspaceConfiguration, emitWarning: boolean): void {
+        const rawEntries = config.get<unknown[]>('ramRegions', []);
+        const { regions, invalidEntries } = this.parseRamRegions(Array.isArray(rawEntries) ? rawEntries : []);
+        this.ramRegions = regions;
+
+        if (emitWarning && invalidEntries.length > 0) {
+            this.emit({
+                type: 'error',
+                errorCode: 'generic',
+                message: `Ignored invalid livewatch.ramRegions entries: ${invalidEntries.join(', ')}. Use "0x20000000-0x20020000".`,
+            });
+        }
+    }
+
+    private parseRamRegions(rawEntries: readonly unknown[]): {
+        regions: Array<{ start: number; end: number }>;
+        invalidEntries: string[];
+    } {
+        const regions: Array<{ start: number; end: number }> = [];
+        const invalidEntries: string[] = [];
+
+        for (const rawEntry of rawEntries) {
+            if (typeof rawEntry !== 'string') {
+                invalidEntries.push(String(rawEntry));
+                continue;
+            }
+
+            const entry = rawEntry.trim();
+            if (!entry) { continue; }
+
+            const match = entry.match(/^(0x[0-9a-fA-F]+|\d+)\s*(?:-|:|\.\.)\s*(0x[0-9a-fA-F]+|\d+)$/);
+            if (!match) {
+                invalidEntries.push(entry);
+                continue;
+            }
+
+            const start = this.parseAddressLiteral(match[1]);
+            const end = this.parseAddressLiteral(match[2]);
+            if (start === null || end === null || start >= end) {
+                invalidEntries.push(entry);
+                continue;
+            }
+
+            regions.push({ start, end });
+        }
+
+        if (regions.length === 0) {
+            return {
+                regions: [...LiveWatchService.DEFAULT_RAM_REGIONS],
+                invalidEntries,
+            };
+        }
+
+        regions.sort((a, b) => a.start - b.start);
+        return { regions, invalidEntries };
+    }
+
+    private parseAddressLiteral(value: string): number | null {
+        const parsed = value.startsWith('0x') || value.startsWith('0X')
+            ? parseInt(value, 16)
+            : parseInt(value, 10);
+        return Number.isFinite(parsed) ? (parsed >>> 0) : null;
     }
 
     // ── Current state ──────────────────────────────────────────
