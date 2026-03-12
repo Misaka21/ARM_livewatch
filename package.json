@@ -3,7 +3,7 @@
   "displayName": "ARM LiveWatch",
   "description": "Real-time variable watch for ARM Cortex-M microcontrollers via OpenOCD, like Keil's Live Watch",
   "version": "0.1.0",
-  "publisher": "misaka21",
+  "publisher": "Misaka21",
   "icon": "icon.png",
   "license": "MIT",
   "repository": {
