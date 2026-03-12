@@ -496,18 +496,24 @@ export class GdbSymbolResolver {
             return cached;
         }
 
-        try {
-            const output = await this.runGdb([
-                `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-                `ptype ${enumTypeName}`,
-            ]);
-            const parsed = this.parseEnumMap(output);
-            this.enumValueCache.set(enumTypeName, parsed);
-            return parsed;
-        } catch {
-            this.enumValueCache.set(enumTypeName, null);
-            return null;
+        for (const candidate of this.buildEnumTypeCandidates(enumTypeName)) {
+            try {
+                const output = await this.runGdb([
+                    `file "${this.elfPath.replace(/"/g, '\\"')}"`,
+                    `ptype ${candidate}`,
+                ]);
+                const parsed = this.parseEnumMap(output);
+                if (parsed && Object.keys(parsed).length > 0) {
+                    this.enumValueCache.set(enumTypeName, parsed);
+                    return parsed;
+                }
+            } catch {
+                // Try next candidate form.
+            }
         }
+
+        this.enumValueCache.set(enumTypeName, null);
+        return null;
     }
 
     private parseEnumMap(output: string): Record<string, string> | null {
@@ -561,5 +567,21 @@ export class GdbSymbolResolver {
             return parseInt(s, 10);
         }
         return null;
+    }
+
+    private buildEnumTypeCandidates(enumTypeName: string): string[] {
+        const normalized = this.normalizeTypeName(enumTypeName);
+        const raw = normalized.replace(/^enum(\s+class)?\s+/i, '').trim();
+        const candidates = [
+            normalized,
+            `enum ${raw}`,
+            `enum class ${raw}`,
+            raw,
+        ];
+        const unique = new Set<string>();
+        for (const c of candidates) {
+            if (c) { unique.add(c); }
+        }
+        return Array.from(unique);
     }
 }

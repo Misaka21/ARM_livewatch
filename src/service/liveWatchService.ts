@@ -279,25 +279,22 @@ export class LiveWatchService implements vscode.Disposable {
         const pointerExpr = root.expression.slice(0, firstArrowIdx).trim();
         if (!pointerExpr) { return; }
 
-        const pointerNode = await this.gdb.resolve(pointerExpr);
-        if (pointerNode.error || pointerNode.address < LiveWatchService.MIN_VALID_ADDR) {
+        // Left side of `->` is a pointer expression by definition.
+        // Resolve its storage address, then read the runtime pointer value.
+        const pointerStorageAddr = await this.gdb.resolveAddress(pointerExpr);
+        if (pointerStorageAddr === null || pointerStorageAddr < LiveWatchService.MIN_VALID_ADDR) {
             throw new Error(`Failed to resolve pointer base: ${pointerExpr}`);
         }
 
-        let baseAddress = pointerNode.address;
-        if (this.isPointerType(pointerNode.typeName)) {
-            const words = await this.ocd.readMemory32(pointerNode.address, 1);
-            if (words.length === 0) {
-                throw new Error(`Cannot read pointer value: ${pointerExpr}`);
-            }
-            const pointerValue = words[0] >>> 0;
-            if (pointerValue < LiveWatchService.MIN_VALID_ADDR) {
-                throw new Error(`Pointer "${pointerExpr}" is null/invalid (0x${pointerValue.toString(16)})`);
-            }
-            baseAddress = pointerValue;
+        const words = await this.ocd.readMemory32(pointerStorageAddr, 1);
+        if (words.length === 0) {
+            throw new Error(`Cannot read pointer value: ${pointerExpr}`);
         }
-
-        this.shiftNodeAddress(root, baseAddress);
+        const pointerValue = words[0] >>> 0;
+        if (pointerValue < LiveWatchService.MIN_VALID_ADDR) {
+            throw new Error(`Pointer "${pointerExpr}" is null/invalid (0x${pointerValue.toString(16)})`);
+        }
+        this.shiftNodeAddress(root, pointerValue);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
@@ -305,10 +302,6 @@ export class LiveWatchService implements vscode.Disposable {
         for (const child of node.children) {
             this.shiftNodeAddress(child, delta);
         }
-    }
-
-    private isPointerType(typeName: string): boolean {
-        return typeName.replace(/\s+/g, ' ').trim().includes('*');
     }
 
     removeWatch(nodeId: string): void {
