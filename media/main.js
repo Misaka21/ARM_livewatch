@@ -33,6 +33,7 @@
     let activeAddReqId = null;
     let pendingRows = null;
     let isValueEditing = false;
+    let editingRowId = null;
 
     // ── Toolbar ────────────────────────────────────────────────
     btnConnect.addEventListener('click', () => vscode.postMessage({ type: 'connect' }));
@@ -85,24 +86,27 @@
         return active instanceof HTMLElement && active.classList.contains('add-input');
     }
 
-    function shouldDeferTreeUpdates() {
+    function isValueInputFocused() {
         const active = document.activeElement;
-        if (!(active instanceof HTMLElement)) { return false; }
-        // Value cell inline editor must not be patched/re-rendered while editing.
-        if (active.classList.contains('value-input')) { return true; }
-        return false;
+        return active instanceof HTMLElement && active.classList.contains('value-input');
     }
 
     function queueIncomingRows(nextRows) {
-        if (isValueEditing || shouldDeferTreeUpdates()) {
-            pendingRows = nextRows;
-            return;
-        }
-
         // While typing in add-watch input, allow value-only patch updates so
         // other rows keep refreshing without destroying caret/input state.
         if (isAddInputFocused()) {
             if (canPatchRows(rows, nextRows) && patchTableValues(rows, nextRows)) {
+                rows = nextRows;
+                return;
+            }
+            pendingRows = nextRows;
+            return;
+        }
+
+        // While editing one value cell, keep refreshing other cells and skip only
+        // the actively edited row to preserve caret/input content.
+        if (isValueEditing || isValueInputFocused()) {
+            if (canPatchRows(rows, nextRows) && patchTableValues(rows, nextRows, editingRowId)) {
                 rows = nextRows;
                 return;
             }
@@ -115,7 +119,7 @@
 
     function flushPendingRows() {
         if (!pendingRows) { return; }
-        if (isValueEditing || shouldDeferTreeUpdates()) { return; }
+        if (isValueEditing || isValueInputFocused()) { return; }
         applyIncomingRows(pendingRows);
         pendingRows = null;
     }
@@ -149,7 +153,7 @@
         return true;
     }
 
-    function patchTableValues(prevRows, nextRows) {
+    function patchTableValues(prevRows, nextRows, skipRowId = null) {
         if (!tbody) { return false; }
 
         const watchTrs = tbody.querySelectorAll('tr.watch-row');
@@ -169,6 +173,9 @@
             if (!tr) { return false; }
             const valTd = tr.children[1];
             if (!(valTd instanceof HTMLElement)) { return false; }
+            if (skipRowId && row.id === skipRowId) {
+                continue;
+            }
 
             const isLeaf = !row.hasChildren;
             if (row.error) {
@@ -448,6 +455,7 @@
     function startEdit(cell, row) {
         if (isValueEditing) { return; }
         isValueEditing = true;
+        editingRowId = row.id;
 
         const input = document.createElement('input');
         input.type = 'text';
@@ -467,6 +475,7 @@
                 vscode.postMessage({ type: 'writeValue', nodeId: row.id, value: v });
             }
             isValueEditing = false;
+            editingRowId = null;
             renderTable();
             flushPendingRows();
         };

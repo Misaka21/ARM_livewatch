@@ -9,6 +9,7 @@ import { WatchNode, createWatchNode } from '../model/watchNode';
 export class GdbSymbolResolver {
     private gdbPath: string;
     private elfPath: string;
+    private enumValueCache = new Map<string, Record<string, string> | null>();
 
     constructor(gdbPath: string, elfPath: string) {
         this.gdbPath = gdbPath;
@@ -19,6 +20,7 @@ export class GdbSymbolResolver {
         this.gdbPath = gdbPath;
         this.elfPath = elfPath;
         this.resolvedGdbCache = null;
+        this.enumValueCache.clear();
     }
 
     /**
@@ -51,11 +53,13 @@ export class GdbSymbolResolver {
             const simpleType = this.parseSimpleType(output);
             const size = this.guessSize(simpleType);
             const node = createWatchNode(variableName, variableName, simpleType, address, size, true);
+            await this.attachEnumValueNames(node);
             return node;
         }
 
         // Parse the struct/class layout
         const node = this.parsePtypeO(ptypeOutput, variableName, variableName, address, true);
+        await this.attachEnumValueNames(node);
         return node;
     }
 
@@ -198,7 +202,7 @@ export class GdbSymbolResolver {
     private parseSimpleType(output: string): string {
         const match = output.match(/type\s*=\s*(.+)/);
         if (match) {
-            return match[1].trim();
+            return this.normalizeTypeName(match[1]);
         }
         return 'unknown';
     }
@@ -244,7 +248,7 @@ export class GdbSymbolResolver {
 
         // Extract top-level type name
         const typeMatch = lines[0].match(/type\s*=\s*(class|struct|union)\s*(\w+)/);
-        const topTypeName = typeMatch ? typeMatch[2] : nodeName;
+        const topTypeName = typeMatch ? this.normalizeTypeName(typeMatch[2]) : nodeName;
 
         // Extract top-level total size (use the last match, nested types also emit this line)
         const totalSizeMatches = [...ptypeOutput.matchAll(/total size \(bytes\):\s+(\d+)/g)];
@@ -316,12 +320,12 @@ export class GdbSymbolResolver {
                     // Array of structs
                     const elemSize = size / arraySize;
                     const arrNode = createWatchNode(
-                        fieldName, fieldExpr, `${nestedTypeName}[${arraySize}]`,
+                        fieldName, fieldExpr, `${this.normalizeTypeName(nestedTypeName)}[${arraySize}]`,
                         fieldAddr, size, false,
                     );
                     for (let ai = 0; ai < arraySize; ai++) {
                         const elemNode = createWatchNode(
-                            `[${ai}]`, `${fieldExpr}[${ai}]`, nestedTypeName,
+                            `[${ai}]`, `${fieldExpr}[${ai}]`, this.normalizeTypeName(nestedTypeName),
                             fieldAddr + ai * elemSize, elemSize, false,
                         );
                         // Parse the nested struct fields for each element
@@ -339,7 +343,7 @@ export class GdbSymbolResolver {
                     parent.children.push(arrNode);
                 } else {
                     const nestedNode = createWatchNode(
-                        fieldName, fieldExpr, nestedTypeName,
+                        fieldName, fieldExpr, this.normalizeTypeName(nestedTypeName),
                         fieldAddr, size, false,
                     );
                     // Recursively parse nested fields
@@ -369,7 +373,7 @@ export class GdbSymbolResolver {
                 if (arraySize > 0) {
                     // Array field
                     const elemSize = size / arraySize;
-                    typeName = typeName.replace(/\s*$/, '');
+                    typeName = this.normalizeTypeName(typeName);
                     const arrNode = createWatchNode(
                         fieldName, fieldExpr, `${typeName}[${arraySize}]`,
                         fieldAddr, size, false,
@@ -385,7 +389,7 @@ export class GdbSymbolResolver {
                 } else {
                     // Scalar field
                     const node = createWatchNode(
-                        fieldName, fieldExpr, typeName,
+                        fieldName, fieldExpr, this.normalizeTypeName(typeName),
                         fieldAddr, size, false,
                     );
                     parent.children.push(node);
@@ -446,5 +450,116 @@ export class GdbSymbolResolver {
             i++;
         }
         return { name: '', arraySize: 0, endLine: i };
+    }
+
+    private normalizeTypeName(typeName: string): string {
+        return typeName.replace(/\s+/g, ' ').trim();
+    }
+
+    private isEnumType(typeName: string): boolean {
+        return /^enum(\s+class)?\s+/i.test(this.normalizeTypeName(typeName));
+    }
+
+    private collectEnumTypes(node: WatchNode, out: Set<string>): void {
+        if (this.isEnumType(node.typeName)) {
+            out.add(this.normalizeTypeName(node.typeName));
+        }
+        for (const child of node.children) {
+            this.collectEnumTypes(child, out);
+        }
+    }
+
+    private applyEnumMap(node: WatchNode, enumTypeName: string, map: Record<string, string>): void {
+        if (this.normalizeTypeName(node.typeName) === enumTypeName) {
+            node.enumValueNames = map;
+        }
+        for (const child of node.children) {
+            this.applyEnumMap(child, enumTypeName, map);
+        }
+    }
+
+    private async attachEnumValueNames(root: WatchNode): Promise<void> {
+        const enumTypes = new Set<string>();
+        this.collectEnumTypes(root, enumTypes);
+        if (enumTypes.size === 0) { return; }
+
+        for (const enumType of enumTypes) {
+            const enumMap = await this.resolveEnumMap(enumType);
+            if (!enumMap || Object.keys(enumMap).length === 0) { continue; }
+            this.applyEnumMap(root, enumType, enumMap);
+        }
+    }
+
+    private async resolveEnumMap(enumTypeName: string): Promise<Record<string, string> | null> {
+        const cached = this.enumValueCache.get(enumTypeName);
+        if (cached !== undefined) {
+            return cached;
+        }
+
+        try {
+            const output = await this.runGdb([
+                `file "${this.elfPath.replace(/"/g, '\\"')}"`,
+                `ptype ${enumTypeName}`,
+            ]);
+            const parsed = this.parseEnumMap(output);
+            this.enumValueCache.set(enumTypeName, parsed);
+            return parsed;
+        } catch {
+            this.enumValueCache.set(enumTypeName, null);
+            return null;
+        }
+    }
+
+    private parseEnumMap(output: string): Record<string, string> | null {
+        const start = output.indexOf('{');
+        const end = output.lastIndexOf('}');
+        if (start === -1 || end === -1 || end <= start) { return null; }
+
+        const body = output.substring(start + 1, end);
+        const entries = body
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+
+        if (entries.length === 0) { return null; }
+
+        const result: Record<string, string> = {};
+        let currentValue = -1;
+
+        for (const entry of entries) {
+            const m = entry.match(/^([A-Za-z_]\w*(?:::\w+)*)\s*(?:=\s*(.+))?$/);
+            if (!m) { continue; }
+            const name = m[1];
+            const explicit = m[2]?.trim();
+
+            let value: number | null;
+            if (explicit) {
+                value = this.parseEnumValueLiteral(explicit);
+                if (value === null) { continue; }
+            } else {
+                value = currentValue + 1;
+            }
+
+            currentValue = value;
+            result[value.toString()] = name;
+        }
+
+        return Object.keys(result).length > 0 ? result : null;
+    }
+
+    private parseEnumValueLiteral(expr: string): number | null {
+        // remove wrapping parentheses and suffixes like U/UL/LL
+        let s = expr.trim();
+        while (s.startsWith('(') && s.endsWith(')')) {
+            s = s.slice(1, -1).trim();
+        }
+        s = s.replace(/([uUlL]+)$/g, '');
+        if (/^-?0x[0-9a-fA-F]+$/.test(s)) {
+            return parseInt(s, 16);
+        }
+        if (/^-?\d+$/.test(s)) {
+            return parseInt(s, 10);
+        }
+        return null;
     }
 }

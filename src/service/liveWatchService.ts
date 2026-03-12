@@ -284,17 +284,20 @@ export class LiveWatchService implements vscode.Disposable {
             throw new Error(`Failed to resolve pointer base: ${pointerExpr}`);
         }
 
-        const words = await this.ocd.readMemory32(pointerNode.address, 1);
-        if (words.length === 0) {
-            throw new Error(`Cannot read pointer value: ${pointerExpr}`);
+        let baseAddress = pointerNode.address;
+        if (this.isPointerType(pointerNode.typeName)) {
+            const words = await this.ocd.readMemory32(pointerNode.address, 1);
+            if (words.length === 0) {
+                throw new Error(`Cannot read pointer value: ${pointerExpr}`);
+            }
+            const pointerValue = words[0] >>> 0;
+            if (pointerValue < LiveWatchService.MIN_VALID_ADDR) {
+                throw new Error(`Pointer "${pointerExpr}" is null/invalid (0x${pointerValue.toString(16)})`);
+            }
+            baseAddress = pointerValue;
         }
 
-        const pointerValue = words[0] >>> 0;
-        if (pointerValue < LiveWatchService.MIN_VALID_ADDR) {
-            throw new Error(`Pointer "${pointerExpr}" is null/invalid (0x${pointerValue.toString(16)})`);
-        }
-
-        this.shiftNodeAddress(root, pointerValue);
+        this.shiftNodeAddress(root, baseAddress);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
@@ -302,6 +305,10 @@ export class LiveWatchService implements vscode.Disposable {
         for (const child of node.children) {
             this.shiftNodeAddress(child, delta);
         }
+    }
+
+    private isPointerType(typeName: string): boolean {
+        return typeName.replace(/\s+/g, ' ').trim().includes('*');
     }
 
     removeWatch(nodeId: string): void {

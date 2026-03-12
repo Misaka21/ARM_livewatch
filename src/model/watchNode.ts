@@ -29,6 +29,7 @@ export interface WatchNode {
     isRoot: boolean;
     changed: boolean;        // Value changed since last poll
     error?: string;          // Error message if resolution failed
+    enumValueNames?: Record<string, string>; // key: integer value (string), value: enum label
 }
 
 /**
@@ -198,6 +199,21 @@ export function formatValue(node: WatchNode, rawWord: number): string {
     }
     // enum (show as integer)
     if (type.startsWith('enum')) {
+        if (node.enumValueNames) {
+            const unsigned = rawWord >>> 0;
+            const unsignedKey = unsigned.toString();
+            const byUnsigned = node.enumValueNames[unsignedKey];
+            if (byUnsigned) {
+                return `${byUnsigned} (${unsigned})`;
+            }
+
+            i32[0] = rawWord;
+            const signed = i32[0];
+            const bySigned = node.enumValueNames[signed.toString()];
+            if (bySigned) {
+                return `${bySigned} (${signed})`;
+            }
+        }
         return (rawWord >>> 0).toString();
     }
 
