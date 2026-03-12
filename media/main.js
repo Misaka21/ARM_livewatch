@@ -204,6 +204,16 @@
         return true;
     }
 
+    function getRowById(rowId) {
+        if (!rowId) { return null; }
+        for (const r of rows) {
+            if (r.id === rowId) {
+                return r;
+            }
+        }
+        return null;
+    }
+
     function handleAddWatchResult(msg) {
         const reqId = typeof msg.reqId === 'number' ? msg.reqId : null;
         if (reqId !== null && activeAddReqId !== reqId) {
@@ -364,7 +374,10 @@
             valTd.textContent = row.value || '';
             if (isLeaf) {
                 valTd.classList.add('editable');
-                valTd.addEventListener('dblclick', () => startEdit(valTd, row));
+                valTd.addEventListener('dblclick', () => {
+                    const current = getRowById(row.id) || row;
+                    startEdit(valTd, current);
+                });
             }
             if (row.changed) {
                 valTd.classList.add('value-changed');
@@ -392,7 +405,11 @@
             tr.classList.add('selected');
         });
         // right-click context
-        tr.addEventListener('contextmenu', (e) => { e.preventDefault(); showCtx(e, row); });
+        tr.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            const current = getRowById(row.id) || row;
+            showCtx(e, current);
+        });
 
         return tr;
     }
