@@ -51,6 +51,11 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     context.subscriptions.push(service);
+
+    // Auto-reveal the LiveWatch view on first activation
+    setTimeout(() => {
+        vscode.commands.executeCommand('workbench.view.extension.livewatch-sidebar');
+    }, 500);
 }
 
 export function deactivate() {

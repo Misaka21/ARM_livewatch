@@ -86,19 +86,12 @@ ins_topic.data_->euler → follow a pointer chain
 
 ## How It Works
 
-```
-┌─────────────┐     TCL:6666     ┌─────────┐     SWD/JTAG     ┌─────┐
-│  VS Code    │ ◄──────────────► │ OpenOCD │ ◄────────────────► │ MCU │
-│  ARM        │   mdw/mww        │         │                    │     │
-│  LiveWatch  │                  └─────────┘                    └─────┘
-└──────┬──────┘
-       │ -batch
-       ▼
-┌─────────────┐
-│ arm-none-   │  Parses ELF/DWARF:
-│ eabi-gdb    │  variable address + type + struct layout
-└─────────────┘
-```
+<!-- GitHub renders the Mermaid block; Marketplace uses the image fallback -->
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://mermaid.ink/img/Z3JhcGggTFIKICAgIHN1YmdyYXBoIFZTIENvZGUKICAgICAgICBBW0FSTSBMaXZlV2F0Y2hdCiAgICBlbmQKICAgIHN1YmdyYXBoIFRhcmdldAogICAgICAgIENbTUNVIENvcnRleC1NXQogICAgZW5kCiAgICBCW09wZW5PQ0RdCiAgICBEW2FybS1ub25lLWVhYmktZ2RiXQogICAgQSAtLSAibWR3IC8gbXd3IHwgVENMIDo2NjY2IiAtLT4gQgogICAgQiAtLSAiU1dEIC8gSlRBRyIgLS0-IEMKICAgIEQgLS4gInBhcnNlIEVMRi9EV0FSRiB8IG9uZS10aW1lIiAuLT4gQQo=?theme=dark&bgColor=1e293b">
+  <img alt="Architecture" src="https://mermaid.ink/img/Z3JhcGggTFIKICAgIHN1YmdyYXBoIFZTIENvZGUKICAgICAgICBBW0FSTSBMaXZlV2F0Y2hdCiAgICBlbmQKICAgIHN1YmdyYXBoIFRhcmdldAogICAgICAgIENbTUNVIENvcnRleC1NXQogICAgZW5kCiAgICBCW09wZW5PQ0RdCiAgICBEW2FybS1ub25lLWVhYmktZ2RiXQogICAgQSAtLSAibWR3IC8gbXd3IHwgVENMIDo2NjY2IiAtLT4gQgogICAgQiAtLSAiU1dEIC8gSlRBRyIgLS0-IEMKICAgIEQgLS4gInBhcnNlIEVMRi9EV0FSRiB8IG9uZS10aW1lIiAuLT4gQQo=?theme=default">
+</picture>
 
 1. **Symbol resolution** — `arm-none-eabi-gdb -batch` reads DWARF info from ELF to get variable addresses and type layouts
 2. **Memory reading** — OpenOCD TCL interface (`mdw` command) reads MCU SRAM in real-time
