@@ -1,0 +1,122 @@
+{
+  "name": "livewatch",
+  "displayName": "Live Watch",
+  "description": "Keil-style live variable watch for STM32 via OpenOCD",
+  "version": "0.1.0",
+  "publisher": "huorui",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Debuggers"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "panel": [
+        {
+          "id": "livewatch-panel",
+          "title": "Live Watch",
+          "icon": "$(eye)"
+        }
+      ]
+    },
+    "views": {
+      "livewatch-panel": [
+        {
+          "type": "webview",
+          "id": "livewatch.watchView",
+          "name": "Live Watch"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "livewatch.addWatch",
+        "title": "Add Watch Variable",
+        "icon": "$(add)",
+        "category": "Live Watch"
+      },
+      {
+        "command": "livewatch.removeWatch",
+        "title": "Remove Watch Variable",
+        "icon": "$(trash)",
+        "category": "Live Watch"
+      },
+      {
+        "command": "livewatch.pausePolling",
+        "title": "Pause Polling",
+        "icon": "$(debug-pause)",
+        "category": "Live Watch"
+      },
+      {
+        "command": "livewatch.resumePolling",
+        "title": "Resume Polling",
+        "icon": "$(debug-start)",
+        "category": "Live Watch"
+      },
+      {
+        "command": "livewatch.clearAll",
+        "title": "Clear All Watches",
+        "icon": "$(clear-all)",
+        "category": "Live Watch"
+      },
+      {
+        "command": "livewatch.refreshSymbols",
+        "title": "Re-resolve All Symbols",
+        "icon": "$(refresh)",
+        "category": "Live Watch"
+      }
+    ],
+    "configuration": {
+      "title": "Live Watch",
+      "properties": {
+        "livewatch.elfPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to ELF file with debug symbols. Leave empty for auto-detect."
+        },
+        "livewatch.gdbPath": {
+          "type": "string",
+          "default": "arm-none-eabi-gdb",
+          "description": "Path to arm-none-eabi-gdb executable"
+        },
+        "livewatch.svdPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to SVD file for peripheral register names (optional)"
+        },
+        "livewatch.openocdHost": {
+          "type": "string",
+          "default": "127.0.0.1",
+          "description": "OpenOCD TCL server host"
+        },
+        "livewatch.openocdPort": {
+          "type": "number",
+          "default": 6666,
+          "description": "OpenOCD TCL server port"
+        },
+        "livewatch.pollInterval": {
+          "type": "number",
+          "default": 200,
+          "description": "Polling interval in milliseconds",
+          "minimum": 50,
+          "maximum": 5000
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "package": "vsce package"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.3.0",
+    "@vscode/vsce": "^2.22.0"
+  }
+}

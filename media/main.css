@@ -1,0 +1,327 @@
+/* ── Live Watch – Clean minimal table ───────────────────────── */
+
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: var(--vscode-editor-font-family, Consolas, 'Courier New', monospace);
+    font-size: 13px;
+    color: var(--vscode-foreground);
+    background: var(--vscode-panel-background, var(--vscode-editor-background));
+    overflow: hidden;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+}
+
+/* ── Toolbar ───────────────────────────────────────────────── */
+
+.toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 2px 8px;
+    background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+    border-bottom: 1px solid var(--vscode-panel-border, #333);
+    flex-shrink: 0;
+    min-height: 26px;
+}
+
+.toolbar-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.toolbar-right {
+    display: flex;
+    align-items: center;
+}
+
+.toolbar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border: none;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--vscode-foreground);
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 20px;
+    white-space: nowrap;
+}
+
+.toolbar-btn:hover {
+    background: var(--vscode-toolbar-hoverBackground, rgba(90, 93, 94, 0.31));
+}
+
+.status-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+}
+
+.status-dot.connected    { background: #3fb950; }
+.status-dot.disconnected { background: #f85149; }
+.status-dot.connecting   { background: #d29922; animation: pulse 1s infinite; }
+
+@keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+
+.status-text {
+    font-size: 11px;
+    opacity: 0.6;
+}
+
+/* ── Table ─────────────────────────────────────────────────── */
+
+.table-container {
+    flex: 1;
+    overflow: auto;
+}
+
+.watch-table {
+    width: 100%;
+    border-collapse: collapse;
+    /* NO table-layout:fixed — let columns auto-size */
+}
+
+.watch-table thead {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+}
+
+.watch-table th {
+    background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
+    border-bottom: 1px solid var(--vscode-panel-border, #444);
+    padding: 3px 12px;
+    text-align: left;
+    font-weight: 600;
+    font-size: 11px;
+    color: var(--vscode-foreground);
+    opacity: 0.7;
+    user-select: none;
+    white-space: nowrap;
+}
+
+/* ── Rows ──────────────────────────────────────────────────── */
+
+.watch-table td {
+    padding: 1px 12px;
+    border-bottom: 1px solid rgba(128,128,128,0.1);
+    white-space: nowrap;
+    height: 22px;
+    line-height: 20px;
+    vertical-align: middle;
+}
+
+.watch-row {
+    cursor: default;
+}
+
+.watch-row:hover {
+    background: var(--vscode-list-hoverBackground, rgba(255,255,255,0.04));
+}
+
+.watch-row.selected {
+    background: var(--vscode-list-activeSelectionBackground, #094771);
+    color: var(--vscode-list-activeSelectionForeground, #fff);
+}
+
+/* Value changed flash */
+@keyframes flash-yellow {
+    0%   { background-color: rgba(232, 171, 0, 0.25); }
+    100% { background-color: transparent; }
+}
+
+.watch-row.just-changed td:nth-child(2) {
+    animation: flash-yellow 0.6s ease-out;
+}
+
+.value-changed {
+    color: #e8ab00;
+}
+
+/* ── Name cell with tree indent ────────────────────────────── */
+
+.name-cell {
+    display: flex;
+    align-items: center;
+}
+
+.indent {
+    flex-shrink: 0;
+}
+
+.toggle {
+    width: 16px;
+    height: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    cursor: pointer;
+    font-size: 10px;
+    opacity: 0.6;
+    user-select: none;
+    border-radius: 2px;
+}
+
+.toggle:hover {
+    opacity: 1;
+    background: rgba(255,255,255,0.08);
+}
+
+.toggle.leaf {
+    visibility: hidden;
+}
+
+.name-text {
+    margin-left: 2px;
+}
+
+/* ── Value cell ────────────────────────────────────────────── */
+
+.value-cell {
+    min-width: 100px;
+    color: var(--vscode-debugTokenExpression-number, #b5cea8);
+}
+
+.value-cell.editable:hover {
+    background: rgba(255,255,255,0.05);
+    cursor: text;
+}
+
+.value-input {
+    width: 100%;
+    background: var(--vscode-input-background);
+    color: var(--vscode-input-foreground);
+    border: 1px solid var(--vscode-focusBorder, #007fd4);
+    padding: 0 4px;
+    font-family: inherit;
+    font-size: inherit;
+    outline: none;
+    height: 20px;
+}
+
+/* ── Address & Type ────────────────────────────────────────── */
+
+.address-text {
+    opacity: 0.5;
+    font-size: 12px;
+}
+
+.type-text {
+    opacity: 0.45;
+    font-size: 12px;
+}
+
+/* ── Error ──────────────────────────────────────────────────── */
+
+.error-value {
+    color: var(--vscode-errorForeground, #f85149);
+    font-style: italic;
+}
+
+/* ── Input row (add variable) ──────────────────────────────── */
+
+.input-row td {
+    padding: 1px 12px;
+    height: 22px;
+}
+
+.input-row .add-input {
+    width: 100%;
+    background: transparent;
+    color: var(--vscode-input-placeholderForeground, rgba(255,255,255,0.3));
+    border: none;
+    padding: 0;
+    font-family: inherit;
+    font-size: inherit;
+    outline: none;
+    height: 20px;
+}
+
+.input-row .add-input:focus {
+    color: var(--vscode-foreground);
+}
+
+.input-row .add-input.pending {
+    opacity: 0.75;
+}
+
+.input-row .add-input.invalid,
+.input-row .add-input.invalid:focus {
+    color: var(--vscode-errorForeground, #f85149);
+    border: 1px solid var(--vscode-errorForeground, #f85149);
+    background: color-mix(in srgb, var(--vscode-input-background, #1e1e1e) 85%, #f85149 15%);
+    padding: 0 4px;
+}
+
+.input-row .add-input::placeholder {
+    color: var(--vscode-input-placeholderForeground, rgba(255,255,255,0.25));
+    font-style: italic;
+}
+
+/* ── Context menu ──────────────────────────────────────────── */
+
+.context-menu {
+    position: fixed;
+    z-index: 100;
+    min-width: 160px;
+    background: var(--vscode-menu-background, #252526);
+    border: 1px solid var(--vscode-menu-border, #454545);
+    border-radius: 4px;
+    padding: 4px 0;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+}
+
+.context-menu.hidden { display: none; }
+
+.context-menu-item {
+    padding: 4px 20px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--vscode-menu-foreground, #ccc);
+}
+
+.context-menu-item:hover {
+    background: var(--vscode-menu-selectionBackground, #094771);
+    color: var(--vscode-menu-selectionForeground, #fff);
+}
+
+.context-menu-item.active::before { content: '\2713  '; }
+
+.context-menu-separator {
+    height: 1px;
+    background: var(--vscode-menu-separatorBackground, #454545);
+    margin: 4px 0;
+}
+
+/* ── Scrollbar ─────────────────────────────────────────────── */
+
+.table-container::-webkit-scrollbar { width: 8px; height: 8px; }
+.table-container::-webkit-scrollbar-track { background: transparent; }
+.table-container::-webkit-scrollbar-thumb {
+    background: var(--vscode-scrollbarSlider-background, rgba(121,121,121,0.4));
+    border-radius: 4px;
+}
+
+/* ── Empty state ───────────────────────────────────────────── */
+
+.empty-hint {
+    text-align: center;
+    padding: 20px;
+    opacity: 0.4;
+    font-size: 12px;
+    font-style: italic;
+}

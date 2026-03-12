@@ -1,0 +1,306 @@
+import * as net from 'net';
+
+/**
+ * TCP client for the OpenOCD TCL interface (default port 6666).
+ *
+ * Protocol:
+ *   Send: "command\x1a"
+ *   Recv: "response\x1a"
+ *
+ * Different OpenOCD builds expose TCL commands differently:
+ *   - some support `ocd_mdw`
+ *   - some only support plain `mdw`
+ * This client auto-detects and uses the supported form.
+ */
+export class OpenOcdTclClient {
+    private socket: net.Socket | null = null;
+    private host: string;
+    private port: number;
+    private connected: boolean = false;
+    private pendingResolve: ((value: string) => void) | null = null;
+    private pendingReject: ((reason: Error) => void) | null = null;
+    private recvBuffer: string = '';
+    private commandQueue: Array<{
+        cmd: string;
+        resolve: (value: string) => void;
+        reject: (reason: Error) => void;
+    }> = [];
+    private busy: boolean = false;
+    private commandStyle: 'unknown' | 'prefixed' | 'plain' = 'unknown';
+
+    constructor(host: string = '127.0.0.1', port: number = 6666) {
+        this.host = host;
+        this.port = port;
+    }
+
+    get isConnected(): boolean {
+        return this.connected;
+    }
+
+    get endpoint(): string {
+        return `${this.host}:${this.port}`;
+    }
+
+    updateConfig(host: string, port: number): void {
+        if (this.host !== host || this.port !== port) {
+            this.host = host;
+            this.port = port;
+            if (this.connected) {
+                this.disconnect();
+            }
+        }
+    }
+
+    /**
+     * Connect to the OpenOCD TCL server.
+     */
+    connect(): Promise<void> {
+        return new Promise((resolve, reject) => {
+            let settled = false;
+            const safeResolve = () => {
+                if (settled) { return; }
+                settled = true;
+                resolve();
+            };
+            const safeReject = (err: Error) => {
+                if (settled) { return; }
+                settled = true;
+                reject(err);
+            };
+
+            if (this.connected && this.socket) {
+                safeResolve();
+                return;
+            }
+            this.disconnect();
+
+            const socket = new net.Socket();
+            socket.setEncoding('utf-8');
+            socket.setTimeout(3000);
+
+            socket.on('connect', () => {
+                this.connected = true;
+                socket.setTimeout(0);
+                safeResolve();
+            });
+
+            socket.on('data', (data: string) => {
+                this.recvBuffer += data;
+                const eom = this.recvBuffer.indexOf('\x1a');
+                if (eom !== -1) {
+                    const response = this.recvBuffer.substring(0, eom);
+                    this.recvBuffer = this.recvBuffer.substring(eom + 1);
+                    if (this.pendingResolve) {
+                        const res = this.pendingResolve;
+                        this.pendingResolve = null;
+                        this.pendingReject = null;
+                        res(response);
+                    }
+                    this.busy = false;
+                    this.drainQueue();
+                }
+            });
+
+            socket.on('error', (err) => {
+                this.connected = false;
+                if (this.pendingReject) {
+                    this.pendingReject(err);
+                    this.pendingResolve = null;
+                    this.pendingReject = null;
+                }
+                safeReject(new Error(`Failed to connect to OpenOCD at ${this.endpoint}: ${err.message}`));
+            });
+
+            socket.on('close', () => {
+                this.connected = false;
+                this.socket = null;
+                if (this.pendingReject) {
+                    this.pendingReject(new Error('Connection closed'));
+                    this.pendingResolve = null;
+                    this.pendingReject = null;
+                }
+                // Reject all queued commands
+                for (const item of this.commandQueue) {
+                    item.reject(new Error('Connection closed'));
+                }
+                this.commandQueue = [];
+                this.busy = false;
+            });
+
+            socket.on('timeout', () => {
+                socket.destroy();
+                safeReject(new Error(`Connection timeout to OpenOCD at ${this.endpoint}`));
+            });
+
+            socket.connect(this.port, this.host);
+            this.socket = socket;
+        });
+    }
+
+    disconnect(): void {
+        if (this.socket) {
+            this.socket.destroy();
+            this.socket = null;
+        }
+        this.connected = false;
+        this.recvBuffer = '';
+        this.pendingResolve = null;
+        this.pendingReject = null;
+        this.commandQueue = [];
+        this.busy = false;
+        this.commandStyle = 'unknown';
+    }
+
+    /**
+     * Execute a TCL command and return the response.
+     */
+    execute(command: string): Promise<string> {
+        return new Promise((resolve, reject) => {
+            if (!this.connected || !this.socket) {
+                reject(new Error('Not connected'));
+                return;
+            }
+            this.commandQueue.push({ cmd: command, resolve, reject });
+            this.drainQueue();
+        });
+    }
+
+    /**
+     * Execute an OpenOCD command, automatically handling TCL command style:
+     *   - newer setups may support `ocd_mdw`
+     *   - others only support plain `mdw`
+     */
+    private async executeOcd(commandWithoutPrefix: string): Promise<string> {
+        if (this.commandStyle !== 'plain') {
+            const prefixedCommand = `ocd_${commandWithoutPrefix}`;
+            const prefixedResponse = await this.execute(prefixedCommand);
+            if (!this.isInvalidPrefixedCommand(prefixedResponse)) {
+                this.commandStyle = 'prefixed';
+                return prefixedResponse;
+            }
+            this.commandStyle = 'plain';
+        }
+
+        return this.executePlainCommand(commandWithoutPrefix);
+    }
+
+    private isInvalidPrefixedCommand(response: string): boolean {
+        return /invalid command name\s+"ocd_[^"]+"/i.test(response);
+    }
+
+    /**
+     * Execute command on plain-style OpenOCD servers.
+     * Wrap in `capture` to avoid flooding debug console with mdw/mdb log lines.
+     */
+    private executePlainCommand(commandWithoutPrefix: string): Promise<string> {
+        const escaped = commandWithoutPrefix
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"');
+        return this.execute(`capture "${escaped}"`).then((resp) => {
+            if (/invalid command name\s+"capture"/i.test(resp)) {
+                return this.execute(commandWithoutPrefix);
+            }
+            return resp;
+        });
+    }
+
+    private drainQueue(): void {
+        if (this.busy || this.commandQueue.length === 0) { return; }
+        if (!this.socket || !this.connected) { return; }
+
+        const item = this.commandQueue.shift()!;
+        this.busy = true;
+        this.pendingResolve = item.resolve;
+        this.pendingReject = item.reject;
+        this.socket.write(item.cmd + '\x1a');
+    }
+
+    // ── Memory read/write helpers ──────────────────────────────
+
+    /**
+     * Read `count` 32-bit words starting at `address`.
+     * Returns an array of raw 32-bit values.
+     */
+    async readMemory32(address: number, wordCount: number): Promise<number[]> {
+        const addrHex = '0x' + address.toString(16);
+        const response = await this.executeOcd(`mdw ${addrHex} ${wordCount}`);
+        return this.parseMdwResponse(response);
+    }
+
+    /**
+     * Read `count` 16-bit halfwords starting at `address`.
+     */
+    async readMemory16(address: number, halfwordCount: number): Promise<number[]> {
+        const addrHex = '0x' + address.toString(16);
+        const response = await this.executeOcd(`mdh ${addrHex} ${halfwordCount}`);
+        return this.parseMdwResponse(response);
+    }
+
+    /**
+     * Read `count` bytes starting at `address`.
+     */
+    async readMemory8(address: number, byteCount: number): Promise<number[]> {
+        const addrHex = '0x' + address.toString(16);
+        const response = await this.executeOcd(`mdb ${addrHex} ${byteCount}`);
+        return this.parseMdwResponse(response);
+    }
+
+    /**
+     * Write a 32-bit word to `address`.
+     */
+    async writeMemory32(address: number, value: number): Promise<void> {
+        const addrHex = '0x' + address.toString(16);
+        const valHex = '0x' + (value >>> 0).toString(16);
+        await this.executeOcd(`mww ${addrHex} ${valHex}`);
+    }
+
+    /**
+     * Write a 16-bit halfword to `address`.
+     */
+    async writeMemory16(address: number, value: number): Promise<void> {
+        const addrHex = '0x' + address.toString(16);
+        const valHex = '0x' + (value & 0xFFFF).toString(16);
+        await this.executeOcd(`mwh ${addrHex} ${valHex}`);
+    }
+
+    /**
+     * Write a byte to `address`.
+     */
+    async writeMemory8(address: number, value: number): Promise<void> {
+        const addrHex = '0x' + address.toString(16);
+        const valHex = '0x' + (value & 0xFF).toString(16);
+        await this.executeOcd(`mwb ${addrHex} ${valHex}`);
+    }
+
+    /**
+     * Parse OpenOCD mdw/mdh/mdb response.
+     * Format: "0x20001000: 41700000 3e4ccccd 00000000 ..."
+     * Can also be multiple lines for large reads.
+     */
+    private parseMdwResponse(response: string): number[] {
+        if (/invalid command name/i.test(response)) {
+            throw new Error(response.trim());
+        }
+
+        const values: number[] = [];
+        const lines = response.trim().split('\n');
+        for (const line of lines) {
+            // Remove address prefix "0xADDR: "
+            const colonIdx = line.indexOf(':');
+            if (colonIdx === -1) { continue; }
+            const dataStr = line.substring(colonIdx + 1).trim();
+            if (!dataStr) { continue; }
+            const words = dataStr.split(/\s+/);
+            for (const w of words) {
+                const v = parseInt(w, 16);
+                if (!isNaN(v)) {
+                    values.push(v);
+                }
+            }
+        }
+        if (values.length === 0 && response.trim().length > 0) {
+            throw new Error(`Unexpected OpenOCD read response: ${response.trim()}`);
+        }
+        return values;
+    }
+}
