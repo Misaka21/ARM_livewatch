@@ -85,6 +85,7 @@ export class LiveWatchService implements vscode.Disposable {
     private static readonly MIN_VALID_ADDR = 0x10000;
     private static readonly RECONNECT_MIN_MS = 1000;
     private static readonly RECONNECT_MAX_MS = 2000;
+    private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
     private static readonly RAM_REGIONS: Array<{ start: number; end: number }> = [
         // STM32 SRAM
         { start: 0x20000000, end: 0x40000000 },
@@ -227,6 +228,7 @@ export class LiveWatchService implements vscode.Disposable {
                     node = this.makeErrorWatchNode(name, addMessage, node);
                 } else {
                     try {
+                        await this.hydratePointerDerefLayouts(node);
                         await this.resolveRuntimePointerChainAddress(node);
                     } catch (err: any) {
                         addMessage = err instanceof Error ? err.message : String(err);
@@ -303,8 +305,7 @@ export class LiveWatchService implements vscode.Disposable {
             throw new Error('Pointer-chain expression needs active target connection');
         }
 
-        const firstArrowIdx = root.expression.indexOf('->');
-        const pointerExpr = root.expression.slice(0, firstArrowIdx).trim();
+        const pointerExpr = this.extractTopLevelArrowLhs(root.expression);
         if (!pointerExpr) { return; }
 
         // `a->b` needs `a` to evaluate to a raw pointer at runtime. When ELF-only
@@ -383,6 +384,128 @@ export class LiveWatchService implements vscode.Disposable {
 
     private formatHex(value: number): string {
         return `0x${(value >>> 0).toString(16)}`;
+    }
+
+    private extractTopLevelArrowLhs(expression: string): string | null {
+        const arrowIdx = this.findTopLevelArrowIndex(expression);
+        if (arrowIdx < 0) { return null; }
+        const lhs = expression.slice(0, arrowIdx).trim();
+        return lhs || null;
+    }
+
+    private findTopLevelArrowIndex(expression: string): number {
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        for (let i = 0; i < expression.length - 1; i++) {
+            const ch = expression[i];
+            if (ch === '(') {
+                parenDepth++;
+                continue;
+            }
+            if (ch === ')') {
+                parenDepth = Math.max(0, parenDepth - 1);
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                continue;
+            }
+            if (ch === ']') {
+                bracketDepth = Math.max(0, bracketDepth - 1);
+                continue;
+            }
+            if (parenDepth === 0 && bracketDepth === 0 && ch === '-' && expression[i + 1] === '>') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private async hydratePointerDerefLayouts(root: WatchNode): Promise<void> {
+        await this.hydratePointerDerefLayoutsRecursive(root);
+    }
+
+    private async hydratePointerDerefLayoutsRecursive(node: WatchNode): Promise<void> {
+        for (const child of node.children) {
+            if (child.pointerDeref && child.pointerCompositePending) {
+                const depth = child.pointerDerefDepth ?? 1;
+                if (depth <= LiveWatchService.MAX_AUTO_POINTER_DEREF_DEPTH) {
+                    const resolved = await this.gdb.resolveTypeLayout(child.typeName, child.name, child.expression, depth);
+                    if (resolved) {
+                        child.typeName = resolved.typeName;
+                        child.size = resolved.size;
+                        child.children = resolved.children;
+                        child.pointerCompositePending = false;
+                        child.value = '';
+                        child.rawValue = 0;
+                        child.hasRawValue = false;
+                        child.changed = false;
+                        this.captureRelativeAddresses(child);
+                    } else {
+                        child.pointerCompositePending = false;
+                    }
+                } else {
+                    child.pointerCompositePending = false;
+                }
+            }
+            await this.hydratePointerDerefLayoutsRecursive(child);
+        }
+    }
+
+    private captureRelativeAddresses(node: WatchNode): void {
+        if (this.isStaticSyntheticNode(node)) {
+            node.relativeAddress = undefined;
+        } else {
+            node.relativeAddress = node.address;
+        }
+        for (const child of node.children) {
+            this.captureRelativeAddresses(child);
+        }
+    }
+
+    private rebasePointerTargetAddresses(
+        node: WatchNode,
+        baseAddress: number,
+        allowPointerDerefNode: boolean = false,
+    ): void {
+        if ((!node.pointerDeref || allowPointerDerefNode) && node.relativeAddress !== undefined) {
+            node.address = baseAddress + node.relativeAddress;
+        }
+        for (const child of node.children) {
+            if (child.pointerDeref) {
+                // Nested pointer-deref branches use their own live pointer value.
+                continue;
+            }
+            this.rebasePointerTargetAddresses(child, baseAddress, false);
+        }
+    }
+
+    private clearPointerTargetValues(node: WatchNode): boolean {
+        let changed = false;
+        if (!this.isStaticSyntheticNode(node)) {
+            const nodeChanged = node.address !== 0 || node.value !== '' || node.hasRawValue;
+            if (nodeChanged) {
+                changed = true;
+            }
+            node.address = 0;
+            node.value = '';
+            node.rawValue = 0;
+            node.hasRawValue = false;
+            node.changed = nodeChanged;
+        } else {
+            node.changed = false;
+        }
+
+        for (const child of node.children) {
+            if (this.clearPointerTargetValues(child)) {
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    private isStaticSyntheticNode(node: WatchNode): boolean {
+        return node.size === 0 && node.expression.includes('::') && !node.pointerDeref;
     }
 
     removeWatch(nodeId: string): void {
@@ -676,13 +799,37 @@ export class LiveWatchService implements vscode.Disposable {
         const prevValue = targetNode.value;
         const prevAddress = targetNode.address;
 
-        if (!this.isLikelyRamAddress(pointerValue) || targetNode.size <= 0) {
-            targetNode.address = 0;
-            targetNode.value = '';
-            targetNode.rawValue = 0;
-            targetNode.hasRawValue = false;
-            targetNode.changed = prevValue !== '' || prevAddress !== 0;
+        if (!this.isLikelyRamAddress(pointerValue)) {
+            return this.clearPointerTargetValues(targetNode);
+        }
+
+        // Composite deref node: rebase full subtree, read one contiguous block,
+        // then recurse into nested pointer deref children.
+        if (targetNode.children.length > 0) {
+            if (targetNode.relativeAddress === undefined) {
+                this.captureRelativeAddresses(targetNode);
+            }
+            this.rebasePointerTargetAddresses(targetNode, pointerValue, true);
+
+            if (targetNode.size <= 0) {
+                targetNode.changed = targetNode.address !== prevAddress;
+                return targetNode.changed;
+            }
+
+            const wordCount = Math.ceil(targetNode.size / 4);
+            const words = await this.ocd.readMemory32(pointerValue, wordCount);
+            if (words.length === 0) {
+                return false;
+            }
+
+            const changedDirect = this.applyValues(targetNode, words, pointerValue);
+            const changedDeref = await this.updatePointerDerefValues(targetNode);
+            targetNode.changed = changedDirect || changedDeref || targetNode.address !== prevAddress;
             return targetNode.changed;
+        }
+
+        if (targetNode.size <= 0) {
+            return this.clearPointerTargetValues(targetNode);
         }
 
         const wordCount = Math.ceil(targetNode.size / 4);
@@ -702,7 +849,7 @@ export class LiveWatchService implements vscode.Disposable {
         targetNode.rawValue = rawWord;
         targetNode.hasRawValue = true;
         const newValue = formatValue(targetNode, rawWord);
-        targetNode.changed = newValue !== prevValue || targetNode.address !== prevAddress;
+        targetNode.changed = newValue !== prevValue || targetNode.address !== prevAddress || prevValue === '';
         targetNode.value = newValue;
         return targetNode.changed;
     }

@@ -7,10 +7,8 @@ import * as net from 'net';
  *   Send: "command\x1a"
  *   Recv: "response\x1a"
  *
- * Different OpenOCD builds expose TCL commands differently:
- *   - some support `ocd_mdw`
- *   - some only support plain `mdw`
- * This client auto-detects and uses the supported form.
+ * Use plain TCL commands wrapped by `capture` so memory read/write traffic
+ * does not flood VSCode Debug Console.
  */
 export class OpenOcdTclClient {
     private socket: net.Socket | null = null;
@@ -26,7 +24,7 @@ export class OpenOcdTclClient {
         reject: (reason: Error) => void;
     }> = [];
     private busy: boolean = false;
-    private commandStyle: 'unknown' | 'prefixed' | 'plain' = 'unknown';
+    private commandStyle: 'unknown' | 'ocd' | 'capture' | 'plain' = 'unknown';
 
     constructor(host: string = '127.0.0.1', port: number = 6666) {
         this.host = host;
@@ -80,6 +78,7 @@ export class OpenOcdTclClient {
 
             socket.on('connect', () => {
                 this.connected = true;
+                this.commandStyle = 'unknown';
                 socket.setTimeout(0);
                 safeResolve();
             });
@@ -166,42 +165,58 @@ export class OpenOcdTclClient {
     }
 
     /**
-     * Execute an OpenOCD command, automatically handling TCL command style:
-     *   - newer setups may support `ocd_mdw`
-     *   - others only support plain `mdw`
+     * Execute an OpenOCD command in quiet mode.
      */
     private async executeOcd(commandWithoutPrefix: string): Promise<string> {
-        if (this.commandStyle !== 'plain') {
-            const prefixedCommand = `ocd_${commandWithoutPrefix}`;
-            const prefixedResponse = await this.execute(prefixedCommand);
-            if (!this.isInvalidPrefixedCommand(prefixedResponse)) {
-                this.commandStyle = 'prefixed';
-                return prefixedResponse;
-            }
-            this.commandStyle = 'plain';
+        if (this.commandStyle === 'ocd') {
+            return this.execute(`ocd_${commandWithoutPrefix}`);
+        }
+        if (this.commandStyle === 'capture') {
+            return this.executeCaptureCommand(commandWithoutPrefix);
+        }
+        if (this.commandStyle === 'plain') {
+            return this.execute(commandWithoutPrefix);
         }
 
-        return this.executePlainCommand(commandWithoutPrefix);
-    }
+        // Unknown style: probe once and cache the best available quiet path.
+        const ocdResp = await this.execute(`ocd_${commandWithoutPrefix}`);
+        if (!this.isInvalidCommandResponse(ocdResp, 'ocd_')) {
+            this.commandStyle = 'ocd';
+            return ocdResp;
+        }
 
-    private isInvalidPrefixedCommand(response: string): boolean {
-        return /invalid command name\s+"ocd_[^"]+"/i.test(response);
+        const captureResp = await this.executeCaptureCommand(commandWithoutPrefix);
+        if (!this.isInvalidCommandResponse(captureResp, 'capture')) {
+            this.commandStyle = 'capture';
+            return captureResp;
+        }
+
+        this.commandStyle = 'plain';
+        return this.execute(commandWithoutPrefix);
     }
 
     /**
      * Execute command on plain-style OpenOCD servers.
      * Wrap in `capture` to avoid flooding debug console with mdw/mdb log lines.
      */
-    private executePlainCommand(commandWithoutPrefix: string): Promise<string> {
+    private executeCaptureCommand(commandWithoutPrefix: string): Promise<string> {
         const escaped = commandWithoutPrefix
             .replace(/\\/g, '\\\\')
             .replace(/"/g, '\\"');
-        return this.execute(`capture "${escaped}"`).then((resp) => {
-            if (/invalid command name\s+"capture"/i.test(resp)) {
-                return this.execute(commandWithoutPrefix);
-            }
-            return resp;
-        });
+        return this.execute(`capture "${escaped}"`);
+    }
+
+    private isInvalidCommandResponse(resp: string, marker?: string): boolean {
+        const s = (resp || '').toLowerCase();
+        if (marker && s.includes(`invalid command name "${marker.toLowerCase()}`)) {
+            return true;
+        }
+        return (
+            s.includes('invalid command name') ||
+            s.includes('unknown command') ||
+            s.includes('unknown or ambiguous command') ||
+            s.includes('wrong # args')
+        );
     }
 
     private drainQueue(): void {

@@ -91,7 +91,8 @@ body {
 .watch-table {
     width: 100%;
     border-collapse: collapse;
-    /* NO table-layout:fixed — let columns auto-size */
+    table-layout: fixed;
+    min-width: 100%;
 }
 
 .watch-table thead {
@@ -101,6 +102,7 @@ body {
 }
 
 .watch-table th {
+    position: relative;
     background: var(--vscode-editorWidget-background, var(--vscode-sideBar-background));
     border-bottom: 1px solid var(--vscode-panel-border, #444);
     padding: 3px 12px;
@@ -113,12 +115,28 @@ body {
     white-space: nowrap;
 }
 
+.watch-table th .col-resizer {
+    position: absolute;
+    top: 0;
+    right: -2px;
+    width: 6px;
+    height: 100%;
+    cursor: col-resize;
+    z-index: 3;
+}
+
+.watch-table th .col-resizer:hover {
+    background: var(--vscode-focusBorder, rgba(0, 127, 212, 0.45));
+}
+
 /* ── Rows ──────────────────────────────────────────────────── */
 
 .watch-table td {
     padding: 1px 12px;
     border-bottom: 1px solid rgba(128,128,128,0.1);
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     height: 22px;
     line-height: 20px;
     vertical-align: middle;
@@ -156,6 +174,7 @@ body {
 .name-cell {
     display: flex;
     align-items: center;
+    overflow: hidden;
 }
 
 .indent {
@@ -187,6 +206,8 @@ body {
 
 .name-text {
     margin-left: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 /* ── Value cell ────────────────────────────────────────────── */
@@ -194,6 +215,12 @@ body {
 .value-cell {
     min-width: 100px;
     color: var(--vscode-debugTokenExpression-number, #b5cea8);
+}
+
+body.resizing-columns,
+body.resizing-columns * {
+    cursor: col-resize !important;
+    user-select: none !important;
 }
 
 .value-cell.editable:hover {

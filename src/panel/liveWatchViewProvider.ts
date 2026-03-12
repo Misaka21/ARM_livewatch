@@ -192,12 +192,18 @@ export class LiveWatchViewProvider implements vscode.WebviewViewProvider {
     <!-- Watch Table -->
     <div class="table-container">
         <table class="watch-table">
+            <colgroup>
+                <col id="col-name">
+                <col id="col-value">
+                <col id="col-address">
+                <col id="col-type">
+            </colgroup>
             <thead>
                 <tr>
-                    <th class="col-name">Name</th>
-                    <th class="col-value">Value</th>
-                    <th class="col-address">Address</th>
-                    <th class="col-type">Type</th>
+                    <th class="col-name" data-col="name">Name</th>
+                    <th class="col-value" data-col="value">Value</th>
+                    <th class="col-address" data-col="address">Address</th>
+                    <th class="col-type" data-col="type">Type</th>
                 </tr>
             </thead>
             <tbody id="watch-tbody">

@@ -32,6 +32,9 @@ export interface WatchNode {
     error?: string;          // Error message if resolution failed
     enumValueNames?: Record<string, string>; // key: integer value (string), value: enum label
     pointerDeref?: boolean;  // Synthetic child node for one-level pointer dereference
+    pointerDerefDepth?: number; // Auto-deref nesting depth for pointer chains
+    pointerCompositePending?: boolean; // Composite pointer deref layout not resolved yet
+    relativeAddress?: number; // Offset relative to pointer target base (for dynamic rebasing)
 }
 
 /**

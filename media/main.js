@@ -19,6 +19,33 @@
     const btnSettings = document.getElementById('btn-settings');
     const statusText = document.getElementById('status-text');
     const contextMenu = document.getElementById('context-menu');
+    const watchTable = document.querySelector('.watch-table');
+    const colEls = {
+        name: document.getElementById('col-name'),
+        value: document.getElementById('col-value'),
+        address: document.getElementById('col-address'),
+        type: document.getElementById('col-type'),
+    };
+    const headerEls = {
+        name: document.querySelector('th[data-col="name"]'),
+        value: document.querySelector('th[data-col="value"]'),
+        address: document.querySelector('th[data-col="address"]'),
+        type: document.querySelector('th[data-col="type"]'),
+    };
+
+    const defaultColWidths = {
+        name: 150,
+        value: 230,
+        address: 220,
+        type: 180,
+    };
+    const minColWidths = {
+        name: 50,
+        value: 120,
+        address: 150,
+        type: 120,
+    };
+    const colWidths = { ...defaultColWidths };
 
     let rows = [];
     let connectionState = 'disconnected';
@@ -34,6 +61,7 @@
     let pendingRows = null;
     let isValueEditing = false;
     let editingRowId = null;
+    let isResizingColumn = false;
 
     // ── Toolbar ────────────────────────────────────────────────
     btnConnect.addEventListener('click', () => vscode.postMessage({ type: 'connect' }));
@@ -41,6 +69,7 @@
     btnRefresh.addEventListener('click', () => vscode.postMessage({ type: 'refreshSymbols' }));
     btnClear.addEventListener('click', () => vscode.postMessage({ type: 'clearAll' }));
     btnSettings.addEventListener('click', () => vscode.postMessage({ type: 'openSettings' }));
+    setupColumnResize();
 
     // ── Messages from extension host ───────────────────────────
     window.addEventListener('message', (event) => {
@@ -89,6 +118,62 @@
     function isValueInputFocused() {
         const active = document.activeElement;
         return active instanceof HTMLElement && active.classList.contains('value-input');
+    }
+
+    function applyColumnWidths() {
+        const keys = Object.keys(colWidths);
+        for (const key of keys) {
+            const colEl = colEls[key];
+            if (!colEl) { continue; }
+            colEl.style.width = `${colWidths[key]}px`;
+        }
+    }
+
+    function setupColumnResize() {
+        if (!watchTable) { return; }
+        applyColumnWidths();
+
+        const keys = Object.keys(headerEls);
+        for (const key of keys) {
+            const th = headerEls[key];
+            if (!th) { continue; }
+            const handle = document.createElement('span');
+            handle.className = 'col-resizer';
+            handle.dataset.col = key;
+            handle.addEventListener('mousedown', (e) => startColumnResize(e, key));
+            th.appendChild(handle);
+        }
+    }
+
+    function startColumnResize(e, key) {
+        if (!(e instanceof MouseEvent)) { return; }
+        e.preventDefault();
+        e.stopPropagation();
+
+        isResizingColumn = true;
+        document.body.classList.add('resizing-columns');
+
+        const startX = e.clientX;
+        const startWidth = colWidths[key];
+
+        const onMove = (evt) => {
+            if (!(evt instanceof MouseEvent)) { return; }
+            const delta = evt.clientX - startX;
+            const minWidth = minColWidths[key] || 120;
+            const next = Math.max(minWidth, startWidth + delta);
+            colWidths[key] = next;
+            applyColumnWidths();
+        };
+
+        const stop = () => {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', stop);
+            isResizingColumn = false;
+            document.body.classList.remove('resizing-columns');
+        };
+
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', stop);
     }
 
     function queueIncomingRows(nextRows) {

@@ -10,6 +10,7 @@ export class GdbSymbolResolver {
     private gdbPath: string;
     private elfPath: string;
     private enumValueCache = new Map<string, Record<string, string> | null>();
+    private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
 
     constructor(gdbPath: string, elfPath: string) {
         this.gdbPath = gdbPath;
@@ -32,8 +33,8 @@ export class GdbSymbolResolver {
     async resolve(variableName: string): Promise<WatchNode> {
         const gdbCommands = [
             `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-            `print &${variableName}`,
-            `ptype /o ${variableName}`,
+            `print &(${variableName})`,
+            `ptype /o (${variableName})`,
         ];
 
         const output = await this.runGdb(gdbCommands);
@@ -58,7 +59,7 @@ export class GdbSymbolResolver {
         }
 
         // Parse the struct/class layout
-        const node = this.parsePtypeO(ptypeOutput, variableName, variableName, address, true);
+        const node = this.parsePtypeO(ptypeOutput, variableName, variableName, address, true, 0);
         await this.attachEnumValueNames(node);
         await this.attachStaticMemberValues(node);
         return node;
@@ -70,7 +71,7 @@ export class GdbSymbolResolver {
     async resolveAddress(variableName: string): Promise<number | null> {
         const output = await this.runGdb([
             `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-            `print &${variableName}`,
+            `print &(${variableName})`,
         ]);
         return this.parseAddress(output, variableName);
     }
@@ -85,6 +86,35 @@ export class GdbSymbolResolver {
             `whatis ${variableName}`,
         ]);
         return this.parseWhatisType(output);
+    }
+
+    /**
+     * Resolve a composite type layout (class/struct/union) and attach it to
+     * the provided expression. Addresses in the returned tree are offsets from 0.
+     */
+    async resolveTypeLayout(
+        typeName: string,
+        nodeName: string,
+        expression: string,
+        pointerDepth: number,
+    ): Promise<WatchNode | null> {
+        for (const candidate of this.buildCompositeTypeCandidates(typeName)) {
+            try {
+                const output = await this.runGdb([
+                    `file "${this.elfPath.replace(/"/g, '\\"')}"`,
+                    `ptype /o ${candidate}`,
+                ]);
+                const ptypeOutput = this.extractPtypeOutput(output);
+                if (!ptypeOutput) { continue; }
+                const root = this.parsePtypeO(ptypeOutput, nodeName, expression, 0, false, pointerDepth);
+                await this.attachEnumValueNames(root);
+                await this.attachStaticMemberValues(root);
+                return root;
+            } catch {
+                // Try next candidate spelling.
+            }
+        }
+        return null;
     }
 
     // ── GDB process execution ──────────────────────────────────
@@ -262,11 +292,12 @@ export class GdbSymbolResolver {
         expression: string,
         baseAddress: number,
         isRoot: boolean,
+        pointerDepth: number,
     ): WatchNode {
         const lines = ptypeOutput.split('\n');
 
         // Extract top-level type name
-        const typeMatch = lines[0].match(/type\s*=\s*(class|struct|union)\s*(\w+)/);
+        const typeMatch = lines[0].match(/type\s*=\s*(class|struct|union)\s+(.+?)\s*\{/);
         const topTypeName = typeMatch ? this.normalizeTypeName(typeMatch[2]) : nodeName;
 
         // Extract top-level total size (use the last match, nested types also emit this line)
@@ -278,7 +309,7 @@ export class GdbSymbolResolver {
         const root = createWatchNode(nodeName, expression, topTypeName, baseAddress, totalSize, isRoot);
 
         // Parse fields
-        this.parseFields(lines, 1, root, expression, baseAddress, 0, topTypeName);
+        this.parseFields(lines, 1, root, expression, baseAddress, 0, topTypeName, pointerDepth);
 
         return root;
     }
@@ -294,6 +325,7 @@ export class GdbSymbolResolver {
         baseAddress: number,
         parentOffset: number,
         scopeTypeName: string,
+        pointerDepth: number,
     ): number {
         let i = startLine;
         while (i < lines.length) {
@@ -356,13 +388,14 @@ export class GdbSymbolResolver {
 
             // Check for nested struct/class/union opening
             const nestedMatch = line.match(
-                /\/\*\s+(\d+)\s+\|\s+(\d+)\s+\*\/\s+(struct|class|union)\s+(\w+)\s*\{/
+                /\/\*\s+(\d+)\s+\|\s+(\d+)\s+\*\/\s+(struct|class|union)(?:\s+(.+?))?\s*\{/
             );
             if (nestedMatch) {
                 const absOffset = parseInt(nestedMatch[1]);
                 const relOffset = Math.max(0, absOffset - parentOffset);
                 const size = parseInt(nestedMatch[2]);
-                const nestedTypeName = nestedMatch[4];
+                const nestedTypeNameRaw = nestedMatch[4] || nestedMatch[3];
+                const nestedTypeName = this.normalizeTypeName(nestedTypeNameRaw);
                 // Find the closing line to get the field name
                 i++;
                 const result = this.findNestedEnd(lines, i);
@@ -370,19 +403,20 @@ export class GdbSymbolResolver {
                 const arraySize = result.arraySize;
                 const endIdx = result.endLine;
 
-                const fieldExpr = `${parentExpr}.${fieldName}`;
+                const fieldExpr = this.composeMemberExpr(parentExpr, fieldName);
                 const fieldAddr = baseAddress + relOffset;
 
                 if (arraySize > 0) {
                     // Array of structs
                     const elemSize = size / arraySize;
                     const arrNode = createWatchNode(
-                        fieldName, fieldExpr, `${this.normalizeTypeName(nestedTypeName)}[${arraySize}]`,
+                        fieldName, fieldExpr, `${nestedTypeName}[${arraySize}]`,
                         fieldAddr, size, false,
                     );
                     for (let ai = 0; ai < arraySize; ai++) {
+                        const elemExpr = this.composeIndexExpr(fieldExpr, ai);
                         const elemNode = createWatchNode(
-                            `[${ai}]`, `${fieldExpr}[${ai}]`, this.normalizeTypeName(nestedTypeName),
+                            `[${ai}]`, elemExpr, nestedTypeName,
                             fieldAddr + ai * elemSize, elemSize, false,
                         );
                         // Parse the nested struct fields for each element
@@ -391,21 +425,22 @@ export class GdbSymbolResolver {
                             lines,
                             i,
                             elemNode,
-                            `${fieldExpr}[${ai}]`,
+                            elemExpr,
                             fieldAddr + ai * elemSize,
                             absOffset,
                             nestedTypeName,
+                            pointerDepth,
                         );
                         arrNode.children.push(elemNode);
                     }
                     parent.children.push(arrNode);
                 } else {
                     const nestedNode = createWatchNode(
-                        fieldName, fieldExpr, this.normalizeTypeName(nestedTypeName),
+                        fieldName, fieldExpr, nestedTypeName,
                         fieldAddr, size, false,
                     );
                     // Recursively parse nested fields
-                    this.parseFields(lines, i, nestedNode, fieldExpr, fieldAddr, absOffset, nestedTypeName);
+                    this.parseFields(lines, i, nestedNode, fieldExpr, fieldAddr, absOffset, nestedTypeName, pointerDepth);
                     parent.children.push(nestedNode);
                 }
 
@@ -430,7 +465,7 @@ export class GdbSymbolResolver {
                     typeName = `${typeName} ${ptrOrRef}`.trim();
                 }
 
-                const fieldExpr = `${parentExpr}.${fieldName}`;
+                const fieldExpr = this.composeMemberExpr(parentExpr, fieldName);
                 const fieldAddr = baseAddress + relOffset;
 
                 if (arraySize > 0) {
@@ -442,8 +477,9 @@ export class GdbSymbolResolver {
                         fieldAddr, size, false,
                     );
                     for (let ai = 0; ai < arraySize; ai++) {
+                        const elemExpr = this.composeIndexExpr(fieldExpr, ai);
                         const elemNode = createWatchNode(
-                            `[${ai}]`, `${fieldExpr}[${ai}]`, typeName,
+                            `[${ai}]`, elemExpr, typeName,
                             fieldAddr + ai * elemSize, elemSize, false,
                         );
                         arrNode.children.push(elemNode);
@@ -451,21 +487,27 @@ export class GdbSymbolResolver {
                     parent.children.push(arrNode);
                 } else {
                     // Scalar field
+                    const normalizedType = this.normalizeTypeName(typeName);
                     const node = createWatchNode(
-                        fieldName, fieldExpr, this.normalizeTypeName(typeName),
+                        fieldName, fieldExpr, normalizedType,
                         fieldAddr, size, false,
                     );
-                    if (this.shouldCreatePointerDerefChild(typeName)) {
-                        const pointeeType = this.normalizePointeeType(typeName);
+                    const nextPointerDepth = pointerDepth + 1;
+                    if (this.shouldCreatePointerDerefChild(normalizedType, nextPointerDepth)) {
+                        const pointeeType = this.normalizePointeeType(normalizedType);
+                        const isScalarPointee = this.isScalarPointeeType(pointeeType);
                         const derefNode = createWatchNode(
                             `*${fieldName}`,
-                            `*(${fieldExpr})`,
+                            this.composePointerDerefExpr(fieldExpr),
                             pointeeType,
                             0,
-                            this.guessSize(pointeeType),
+                            isScalarPointee ? this.guessSize(pointeeType) : 0,
                             false,
                         );
                         derefNode.pointerDeref = true;
+                        derefNode.pointerDerefDepth = nextPointerDepth;
+                        derefNode.pointerCompositePending = !isScalarPointee;
+                        derefNode.relativeAddress = 0;
                         node.children.push(derefNode);
                     }
                     parent.children.push(node);
@@ -701,11 +743,38 @@ export class GdbSymbolResolver {
         return Array.from(unique);
     }
 
-    private shouldCreatePointerDerefChild(typeName: string): boolean {
+    private buildCompositeTypeCandidates(typeName: string): string[] {
+        const normalized = this.normalizeTypeName(typeName);
+        const stripped = this.normalizeTypeName(normalized.replace(/\b(const|volatile)\b/g, ' '));
+        const raw = stripped.replace(/^(class|struct|union)\s+/, '').trim();
+        const candidates = [
+            normalized,
+            stripped,
+            raw,
+            `struct ${raw}`,
+            `class ${raw}`,
+            `union ${raw}`,
+        ];
+        const unique = new Set<string>();
+        for (const c of candidates) {
+            if (c) { unique.add(c); }
+        }
+        return Array.from(unique);
+    }
+
+    private shouldCreatePointerDerefChild(typeName: string, nextPointerDepth: number): boolean {
+        if (nextPointerDepth > GdbSymbolResolver.MAX_AUTO_POINTER_DEREF_DEPTH) {
+            return false;
+        }
         const normalized = this.normalizeTypeName(typeName);
         if (!normalized.includes('*')) { return false; }
         const pointee = this.normalizePointeeType(normalized).toLowerCase();
-        // Keep it conservative: only dereference plain scalar POD-like targets.
+        if (!pointee || pointee === 'void') { return false; }
+        return true;
+    }
+
+    private isScalarPointeeType(typeName: string): boolean {
+        const pointee = this.normalizeTypeName(typeName).toLowerCase();
         return (
             pointee === 'float' ||
             pointee === 'double' ||
@@ -723,11 +792,25 @@ export class GdbSymbolResolver {
             pointee === 'int' ||
             pointee === 'unsigned int' ||
             pointee === 'short' ||
+            pointee === 'signed short' ||
             pointee === 'unsigned short' ||
             pointee === 'long' ||
+            pointee === 'signed long' ||
             pointee === 'unsigned long' ||
             pointee.startsWith('enum ')
         );
+    }
+
+    private composeMemberExpr(parentExpr: string, fieldName: string): string {
+        return `(${parentExpr}).${fieldName}`;
+    }
+
+    private composeIndexExpr(parentExpr: string, index: number): string {
+        return `(${parentExpr})[${index}]`;
+    }
+
+    private composePointerDerefExpr(expr: string): string {
+        return `*(${expr})`;
     }
 
     private normalizePointeeType(typeName: string): string {
@@ -735,7 +818,7 @@ export class GdbSymbolResolver {
         t = t.replace(/\s*\*+\s*$/, '');
         t = t.replace(/\b(const|volatile)\b/g, ' ');
         t = this.normalizeTypeName(t);
-        t = t.replace(/^(class|struct)\s+/, '');
+        t = t.replace(/^(class|struct|union)\s+/, '');
         return this.normalizeTypeName(t);
     }
 }
