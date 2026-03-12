@@ -353,7 +353,9 @@ export class LiveWatchService implements vscode.Disposable {
                 'or the pointer has not been initialized yet.'
             );
         }
-        this.shiftNodeAddress(root, pointerValue - root.address);
+        // Addresses from `ptype /o a->b` are offsets within the pointee object.
+        // Rebase by adding runtime pointer base once.
+        this.shiftNodeAddress(root, pointerValue);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
