@@ -60,6 +60,7 @@ export class GdbSymbolResolver {
         // Parse the struct/class layout
         const node = this.parsePtypeO(ptypeOutput, variableName, variableName, address, true);
         await this.attachEnumValueNames(node);
+        await this.attachStaticMemberValues(node);
         return node;
     }
 
@@ -259,7 +260,7 @@ export class GdbSymbolResolver {
         const root = createWatchNode(nodeName, expression, topTypeName, baseAddress, totalSize, isRoot);
 
         // Parse fields
-        this.parseFields(lines, 1, root, expression, baseAddress, 0);
+        this.parseFields(lines, 1, root, expression, baseAddress, 0, topTypeName);
 
         return root;
     }
@@ -274,6 +275,7 @@ export class GdbSymbolResolver {
         parentExpr: string,
         baseAddress: number,
         parentOffset: number,
+        scopeTypeName: string,
     ): number {
         let i = startLine;
         while (i < lines.length) {
@@ -293,6 +295,43 @@ export class GdbSymbolResolver {
 
             // Total size line
             if (line.match(/total size \(bytes\)/)) {
+                i++;
+                continue;
+            }
+
+            // Static members of current scope/class:
+            //   static const uint8_t MAX_MOTORS;
+            //   static struct DjiDriver::TxGroup tx_groups_[6];
+            const staticMatch = line.match(/^\s*static\s+(.+?)\s+(\w+)(\[(\d+)\])?\s*;/);
+            if (staticMatch) {
+                const staticType = this.normalizeTypeName(staticMatch[1]);
+                const fieldName = staticMatch[2];
+                const arraySize = staticMatch[4] ? parseInt(staticMatch[4]) : 0;
+                const staticExpr = `${scopeTypeName}::${fieldName}`;
+
+                if (arraySize > 0) {
+                    const arrNode = createWatchNode(
+                        fieldName,
+                        staticExpr,
+                        `${staticType}[${arraySize}]`,
+                        0,
+                        0,
+                        false,
+                    );
+                    arrNode.value = `[${arraySize}]`;
+                    parent.children.push(arrNode);
+                } else {
+                    const node = createWatchNode(
+                        fieldName,
+                        staticExpr,
+                        staticType,
+                        0,
+                        0,
+                        false,
+                    );
+                    parent.children.push(node);
+                }
+
                 i++;
                 continue;
             }
@@ -336,7 +375,8 @@ export class GdbSymbolResolver {
                             elemNode,
                             `${fieldExpr}[${ai}]`,
                             fieldAddr + ai * elemSize,
-                            absOffset
+                            absOffset,
+                            nestedTypeName,
                         );
                         arrNode.children.push(elemNode);
                     }
@@ -347,7 +387,7 @@ export class GdbSymbolResolver {
                         fieldAddr, size, false,
                     );
                     // Recursively parse nested fields
-                    this.parseFields(lines, i, nestedNode, fieldExpr, fieldAddr, absOffset);
+                    this.parseFields(lines, i, nestedNode, fieldExpr, fieldAddr, absOffset, nestedTypeName);
                     parent.children.push(nestedNode);
                 }
 
@@ -357,15 +397,20 @@ export class GdbSymbolResolver {
 
             // Regular field: /* offset | size */   type name;
             const fieldMatch = line.match(
-                /\/\*\s+(\d+)\s+\|\s+(\d+)\s+\*\/\s+(.+?)\s+(\w+)(\[(\d+)\])?\s*;/
+                /\/\*\s+(\d+)\s+\|\s+(\d+)\s+\*\/\s+(.+?)\s*([*&]+)?\s*(\w+)(\[(\d+)\])?\s*;/
             );
             if (fieldMatch) {
                 const absOffset = parseInt(fieldMatch[1]);
                 const relOffset = Math.max(0, absOffset - parentOffset);
                 const size = parseInt(fieldMatch[2]);
                 let typeName = fieldMatch[3].trim();
-                const fieldName = fieldMatch[4];
-                const arraySize = fieldMatch[6] ? parseInt(fieldMatch[6]) : 0;
+                const ptrOrRef = fieldMatch[4] ? fieldMatch[4].trim() : '';
+                const fieldName = fieldMatch[5];
+                const arraySize = fieldMatch[7] ? parseInt(fieldMatch[7]) : 0;
+
+                if (ptrOrRef) {
+                    typeName = `${typeName} ${ptrOrRef}`.trim();
+                }
 
                 const fieldExpr = `${parentExpr}.${fieldName}`;
                 const fieldAddr = baseAddress + relOffset;
@@ -567,6 +612,46 @@ export class GdbSymbolResolver {
             return parseInt(s, 10);
         }
         return null;
+    }
+
+    private async attachStaticMemberValues(root: WatchNode): Promise<void> {
+        const staticLeaves: WatchNode[] = [];
+        this.collectStaticLeaves(root, staticLeaves);
+        for (const node of staticLeaves) {
+            const value = await this.resolveExpressionValue(node.expression);
+            if (value !== null) {
+                node.value = value;
+            }
+        }
+    }
+
+    private collectStaticLeaves(node: WatchNode, out: WatchNode[]): void {
+        if (
+            node.children.length === 0 &&
+            node.address === 0 &&
+            node.size === 0 &&
+            node.expression.includes('::') &&
+            !node.typeName.includes('[')
+        ) {
+            out.push(node);
+        }
+        for (const child of node.children) {
+            this.collectStaticLeaves(child, out);
+        }
+    }
+
+    private async resolveExpressionValue(expression: string): Promise<string | null> {
+        try {
+            const output = await this.runGdb([
+                `file "${this.elfPath.replace(/"/g, '\\"')}"`,
+                `print ${expression}`,
+            ]);
+            const m = output.match(/\$\d+\s*=\s*([^\n]+)/);
+            if (!m) { return null; }
+            return m[1].trim();
+        } catch {
+            return null;
+        }
     }
 
     private buildEnumTypeCandidates(enumTypeName: string): string[] {

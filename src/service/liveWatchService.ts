@@ -5,6 +5,7 @@ import { autoDetectElfPath } from '../elf/elfAutoDetect';
 import {
     WatchNode,
     DisplayFormat,
+    createWatchNode,
     flattenTree,
     formatValue,
     parseWriteValue,
@@ -84,6 +85,12 @@ export class LiveWatchService implements vscode.Disposable {
     private static readonly MIN_VALID_ADDR = 0x10000;
     private static readonly RECONNECT_MIN_MS = 1000;
     private static readonly RECONNECT_MAX_MS = 2000;
+    private static readonly RAM_REGIONS: Array<{ start: number; end: number }> = [
+        // STM32 SRAM
+        { start: 0x20000000, end: 0x40000000 },
+        // STM32 CCM / DTCM-like regions used by some projects for heap
+        { start: 0x10000000, end: 0x20000000 },
+    ];
 
     onEvent(listener: (event: ServiceEvent) => void): void {
         this.listeners.push(listener);
@@ -203,44 +210,60 @@ export class LiveWatchService implements vscode.Disposable {
             return;
         }
 
+        let node: WatchNode;
+        let addMessage: string | undefined;
+
         // Auto-detect ELF if not configured
         await this.ensureElfPath();
         const elfPath = this.getElfPath();
         if (!elfPath) {
-            this.emit({
-                type: 'addWatchResult',
-                addWatchName: name,
-                addWatchSuccess: false,
-                addWatchReqId: reqId,
-                message: 'No ELF file found. Set livewatch.elfPath or add a cortex-debug launch config.',
-            });
-            return;
-        }
-
-        try {
-            const node = await this.gdb.resolve(name);
-            await this.resolveRuntimePointerChainAddress(node);
-            this.watchList.push(node);
-            this.emitTree();
-            this.emit({
-                type: 'addWatchResult',
-                addWatchName: name,
-                addWatchSuccess: true,
-                addWatchReqId: reqId,
-            });
-
-            if (save) {
-                this.saveWatchList();
+            addMessage = 'No ELF file found. Set livewatch.elfPath or add a cortex-debug launch config.';
+            node = this.makeErrorWatchNode(name, addMessage);
+        } else {
+            try {
+                node = await this.gdb.resolve(name);
+                if (node.error) {
+                    addMessage = node.error;
+                    node = this.makeErrorWatchNode(name, addMessage, node);
+                } else {
+                    try {
+                        await this.resolveRuntimePointerChainAddress(node);
+                    } catch (err: any) {
+                        addMessage = err instanceof Error ? err.message : String(err);
+                        node = this.makeErrorWatchNode(name, addMessage, node);
+                    }
+                }
+            } catch (err: any) {
+                addMessage = `Failed to resolve "${name}": ${err.message}`;
+                node = this.makeErrorWatchNode(name, addMessage);
             }
-        } catch (err: any) {
-            this.emit({
-                type: 'addWatchResult',
-                addWatchName: name,
-                addWatchSuccess: false,
-                addWatchReqId: reqId,
-                message: `Failed to resolve "${name}": ${err.message}`,
-            });
         }
+
+        this.watchList.push(node);
+        this.emitTree();
+        this.emit({
+            type: 'addWatchResult',
+            addWatchName: name,
+            addWatchSuccess: true,
+            addWatchReqId: reqId,
+            message: addMessage,
+        });
+
+        if (save) {
+            this.saveWatchList();
+        }
+    }
+
+    private makeErrorWatchNode(name: string, message: string, source?: WatchNode): WatchNode {
+        const node = source ?? createWatchNode(name, name, '???', 0, 0, true);
+        node.error = message;
+        node.value = '';
+        node.rawValue = 0;
+        node.address = 0;
+        node.size = 0;
+        node.children = [];
+        node.expanded = true;
+        return node;
     }
 
     /**
@@ -270,7 +293,12 @@ export class LiveWatchService implements vscode.Disposable {
      */
     private async resolveRuntimePointerChainAddress(root: WatchNode): Promise<void> {
         if (!root.expression.includes('->')) { return; }
-        if (root.address >= LiveWatchService.MIN_VALID_ADDR) { return; }
+        if (this.isLikelyRamAddress(root.address)) { return; }
+        if (root.address >= LiveWatchService.MIN_VALID_ADDR) {
+            throw new Error(
+                `Resolved non-RAM address for "${root.expression}" (0x${root.address.toString(16)})`
+            );
+        }
         if (!this.ocd.isConnected) {
             throw new Error('Pointer-chain expression needs active target connection');
         }
@@ -291,17 +319,29 @@ export class LiveWatchService implements vscode.Disposable {
             throw new Error(`Cannot read pointer value: ${pointerExpr}`);
         }
         const pointerValue = words[0] >>> 0;
-        if (pointerValue < LiveWatchService.MIN_VALID_ADDR) {
-            throw new Error(`Pointer "${pointerExpr}" is null/invalid (0x${pointerValue.toString(16)})`);
+        if (!this.isLikelyRamAddress(pointerValue)) {
+            throw new Error(`Pointer "${pointerExpr}" is not a RAM address (0x${pointerValue.toString(16)})`);
         }
         this.shiftNodeAddress(root, pointerValue);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
-        node.address += delta;
+        // Synthetic/static nodes use address=0,size=0 and must not be rebased.
+        if (node.size > 0 || node.isRoot) {
+            node.address += delta;
+        }
         for (const child of node.children) {
             this.shiftNodeAddress(child, delta);
         }
+    }
+
+    private isLikelyRamAddress(address: number): boolean {
+        for (const region of LiveWatchService.RAM_REGIONS) {
+            if (address >= region.start && address < region.end) {
+                return true;
+            }
+        }
+        return false;
     }
 
     removeWatch(nodeId: string): void {
@@ -346,7 +386,7 @@ export class LiveWatchService implements vscode.Disposable {
 
     async writeValue(nodeId: string, newValueStr: string): Promise<void> {
         const node = this.findNodeInList(nodeId);
-        if (!node || node.address === undefined || node.address === null) {
+        if (!node || node.address === undefined || node.address === null || node.address <= 0 || node.size <= 0) {
             this.emit({ type: 'error', message: 'Cannot write: node not found or no address' });
             return;
         }
@@ -461,6 +501,10 @@ export class LiveWatchService implements vscode.Disposable {
         let anyChanged = false;
 
         if (node.children.length === 0) {
+            if (node.size <= 0 || node.address <= 0) {
+                node.changed = false;
+                return false;
+            }
             // Leaf node — extract value from the word array
             const byteOffset = node.address - blockBase;
             const wordIndex = Math.floor(byteOffset / 4);
