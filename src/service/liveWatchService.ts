@@ -49,6 +49,7 @@ export class LiveWatchService implements vscode.Disposable {
     private paused: boolean = false;
     private polling: boolean = false;
     private connectionState: ConnectionState = 'disconnected';
+    private readFailureBackoff = new Map<string, { address: number; failures: number; nextRetryAt: number }>();
     private listeners: ((event: ServiceEvent) => void)[] = [];
     private context: vscode.ExtensionContext;
     private disposed: boolean = false;
@@ -89,11 +90,12 @@ export class LiveWatchService implements vscode.Disposable {
     private static readonly RECONNECT_MIN_MS = 1000;
     private static readonly RECONNECT_MAX_MS = 2000;
     private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
+    private static readonly READ_FAILURE_BASE_BACKOFF_MS = 250;
+    private static readonly READ_FAILURE_MAX_BACKOFF_MS = 10_000;
     private static readonly DEFAULT_RAM_REGIONS: Array<{ start: number; end: number }> = [
-        // STM32 SRAM
-        { start: 0x20000000, end: 0x40000000 },
-        // STM32 CCM / DTCM-like regions used by some projects for heap
-        { start: 0x10000000, end: 0x20000000 },
+        // Conservative defaults for common STM32 SRAM windows.
+        { start: 0x20000000, end: 0x20020000 },
+        { start: 0x10000000, end: 0x10010000 },
     ];
     private elfResolutionIssue: string = '';
     private ramRegions: Array<{ start: number; end: number }> = [...LiveWatchService.DEFAULT_RAM_REGIONS];
@@ -182,7 +184,7 @@ export class LiveWatchService implements vscode.Disposable {
                 this.emit({
                     type: 'error',
                     errorCode: 'connect_failed',
-                    message: `OpenOCD connect failed (${this.ocd.endpoint}): ${message}. If using cortex-debug, check Debug Console for "tcl_port" and set livewatch.openocdPort.`,
+                    message: `OpenOCD connect failed (${this.ocd.endpoint}): ${message}`,
                 });
             }
         }
@@ -301,40 +303,46 @@ export class LiveWatchService implements vscode.Disposable {
      * (e.g. 0x2c). Recover the real address by reading the runtime pointer.
      */
     private async resolveRuntimePointerChainAddress(root: WatchNode): Promise<void> {
-        const pointerExpr = await this.findPointerBaseExpression(root.expression);
+        const pointerExpr = root.pointerBaseExpr ?? await this.findPointerBaseExpression(root.expression);
         if (!pointerExpr) { return; }
-        if (this.isLikelyRamAddress(root.address)) { return; }
         if (!this.ocd.isConnected) {
             throw new Error('Pointer-chain expression needs active target connection');
         }
 
-        // `a->b` needs `a` to evaluate to a raw pointer at runtime. When ELF-only
-        // resolution returns just a field offset for the full expression, recover the
-        // base by reading the live pointer value from target memory.
-        const pointerStorageAddr = await this.gdb.resolveAddress(pointerExpr);
-        if (pointerStorageAddr === null || pointerStorageAddr < LiveWatchService.MIN_VALID_ADDR) {
-            throw new Error(`Failed to resolve pointer base: ${pointerExpr}`);
+        // Resolve and cache pointer-base metadata once per root expression.
+        if (root.pointerBaseExpr !== pointerExpr || !root.pointerStorageAddress || !root.pointerBaseType) {
+            const pointerStorageAddr = await this.gdb.resolveAddress(pointerExpr);
+            if (pointerStorageAddr === null || pointerStorageAddr < LiveWatchService.MIN_VALID_ADDR) {
+                throw new Error(`Failed to resolve pointer base: ${pointerExpr}`);
+            }
+            const pointerTypeName = await this.gdb.resolveType(pointerExpr);
+            if (!pointerTypeName) {
+                throw new Error(`Failed to resolve pointer type: ${pointerExpr}`);
+            }
+            if (!this.isPointerType(pointerTypeName)) {
+                throw new Error(
+                    `Left side of "${root.expression}" is not a raw pointer ` +
+                    `(${pointerExpr}: ${pointerTypeName}). operator-> proxies are not supported.`
+                );
+            }
+            root.pointerBaseExpr = pointerExpr;
+            root.pointerStorageAddress = pointerStorageAddr;
+            root.pointerBaseType = pointerTypeName;
         }
-        const pointerTypeName = await this.gdb.resolveType(pointerExpr);
-        if (!pointerTypeName) {
-            throw new Error(`Failed to resolve pointer type: ${pointerExpr}`);
-        }
-        if (!this.isPointerType(pointerTypeName)) {
-            throw new Error(
-                `Left side of "${root.expression}" is not a raw pointer ` +
-                `(${pointerExpr}: ${pointerTypeName}). operator-> proxies are not supported.`
-            );
-        }
+
+        const pointerStorageAddr = root.pointerStorageAddress!;
+        const pointerTypeName = root.pointerBaseType!;
 
         let pointerValue = 0;
         let gotPointer = false;
+        const rootSpanBytes = Math.max(root.size, 4);
         // Retry a few times to avoid transient bad reads while target is running.
         for (let attempt = 0; attempt < 3; attempt++) {
-            const words = await this.ocd.readMemory32(pointerStorageAddr, 1);
-            if (words.length > 0) {
+            const words = await this.readMemory32WithBackoff(root, pointerStorageAddr, 1);
+            if (words && words.length > 0) {
                 pointerValue = words[0] >>> 0;
                 gotPointer = true;
-                if (this.isLikelyRamAddress(pointerValue)) {
+                if (this.isLikelyRamRange(pointerValue, rootSpanBytes)) {
                     break;
                 }
             }
@@ -345,7 +353,7 @@ export class LiveWatchService implements vscode.Disposable {
         if (!gotPointer) {
             throw new Error(`Cannot read pointer value: ${pointerExpr}`);
         }
-        if (!this.isLikelyRamAddress(pointerValue)) {
+        if (!this.isLikelyRamRange(pointerValue, rootSpanBytes)) {
             throw new Error(
                 `Pointer "${pointerExpr}" resolved via ${this.formatHex(pointerStorageAddr)} ` +
                 `to non-RAM value ${this.formatHex(pointerValue)} ` +
@@ -355,9 +363,11 @@ export class LiveWatchService implements vscode.Disposable {
                 'If your target uses non-default RAM ranges, set livewatch.ramRegions.'
             );
         }
-        // Addresses from `ptype /o a->b` are offsets within the pointee object.
-        // Rebase by adding runtime pointer base once.
-        this.shiftNodeAddress(root, pointerValue);
+        // Capture relative offsets once, then rebase absolutely each poll.
+        if (root.relativeAddress === undefined) {
+            this.capturePointerRootRelativeAddresses(root);
+        }
+        this.rebasePointerRootAddresses(root, pointerValue);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
@@ -373,6 +383,22 @@ export class LiveWatchService implements vscode.Disposable {
     private isLikelyRamAddress(address: number): boolean {
         for (const region of this.ramRegions) {
             if (address >= region.start && address < region.end) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private isLikelyRamRange(address: number, sizeBytes: number): boolean {
+        if (sizeBytes <= 0) {
+            return this.isLikelyRamAddress(address);
+        }
+        const endExclusive = address + sizeBytes;
+        if (!Number.isFinite(endExclusive) || endExclusive > 0x1_0000_0000) {
+            return false;
+        }
+        for (const region of this.ramRegions) {
+            if (address >= region.start && endExclusive <= region.end) {
                 return true;
             }
         }
@@ -499,6 +525,34 @@ export class LiveWatchService implements vscode.Disposable {
         return null;
     }
 
+    private capturePointerRootRelativeAddresses(node: WatchNode): void {
+        if (!node.pointerDeref) {
+            if (this.isPointerRootOffsetAddress(node.address)) {
+                node.relativeAddress = node.address;
+            } else if (node.relativeAddress === undefined) {
+                node.relativeAddress = undefined;
+            }
+        }
+        for (const child of node.children) {
+            if (child.pointerDeref) { continue; }
+            this.capturePointerRootRelativeAddresses(child);
+        }
+    }
+
+    private isPointerRootOffsetAddress(address: number): boolean {
+        return address >= 0 && address < LiveWatchService.MIN_VALID_ADDR;
+    }
+
+    private rebasePointerRootAddresses(node: WatchNode, baseAddress: number): void {
+        if (!node.pointerDeref && node.relativeAddress !== undefined) {
+            node.address = baseAddress + node.relativeAddress;
+        }
+        for (const child of node.children) {
+            if (child.pointerDeref) { continue; }
+            this.rebasePointerRootAddresses(child, baseAddress);
+        }
+    }
+
     private async hydratePointerDerefLayouts(root: WatchNode): Promise<void> {
         await this.hydratePointerDerefLayoutsRecursive(root);
     }
@@ -593,6 +647,7 @@ export class LiveWatchService implements vscode.Disposable {
             // Only remove root-level watches
             const root = this.findRootForId(nodeId);
             if (root) {
+                this.clearReadBackoffForSubtree(root);
                 this.watchList = this.watchList.filter(n => n !== root);
                 this.emitTree();
                 this.saveWatchList();
@@ -601,6 +656,9 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     clearAll(): void {
+        for (const root of this.watchList) {
+            this.clearReadBackoffForSubtree(root);
+        }
         this.watchList = [];
         this.emitTree();
         this.saveWatchList();
@@ -720,6 +778,11 @@ export class LiveWatchService implements vscode.Disposable {
                     if (!recovered) { continue; }
                     anyChanged = true;
                 }
+                const pointerRebased = await this.refreshPointerRootAddress(root);
+                if (!pointerRebased) {
+                    anyChanged = true;
+                    continue;
+                }
                 const changed = await this.readNodeValues(root);
                 if (changed) { anyChanged = true; }
             }
@@ -755,19 +818,77 @@ export class LiveWatchService implements vscode.Disposable {
     private async readNodeValues(node: WatchNode): Promise<boolean> {
         if (node.address === undefined || node.address === null || node.size === 0) { return false; }
         if (node.address <= 0) { return false; }
+        if (!this.isLikelyRamRange(node.address, Math.max(node.size, 1))) {
+            return false;
+        }
 
         const wordCount = Math.ceil(node.size / 4);
-        const words = await this.ocd.readMemory32(node.address, wordCount);
-        if (words.length === 0) { return false; }
+        const words = await this.readMemory32WithBackoff(node, node.address, wordCount);
+        if (!words || words.length === 0) { return false; }
 
         const changedDirect = this.applyValues(node, words, node.address);
         const changedDeref = await this.updatePointerDerefValues(node);
         return changedDirect || changedDeref;
     }
 
+    private async readMemory32WithBackoff(
+        node: WatchNode,
+        address: number,
+        wordCount: number,
+    ): Promise<number[] | null> {
+        const now = Date.now();
+        const prev = this.readFailureBackoff.get(node.id);
+        if (prev && prev.address === address && now < prev.nextRetryAt) {
+            return null;
+        }
+
+        try {
+            // `cortex-debug` uses a dedicated live-monitor GDB session for background reads.
+            // On single-connection OpenOCD setups that session is rejected, so live polling
+            // must stay on the quiet TCL path instead of opening another GDB client.
+            const words = await this.ocd.readMemory32(address, wordCount);
+            this.readFailureBackoff.delete(node.id);
+            return words;
+        } catch (err: any) {
+            if (!this.isMemoryReadFailureError(err)) {
+                throw err;
+            }
+            const failures = prev && prev.address === address ? Math.min(prev.failures + 1, 8) : 1;
+            const delay = Math.min(
+                LiveWatchService.READ_FAILURE_MAX_BACKOFF_MS,
+                LiveWatchService.READ_FAILURE_BASE_BACKOFF_MS * (1 << (failures - 1)),
+            );
+            this.readFailureBackoff.set(node.id, {
+                address,
+                failures,
+                nextRetryAt: now + delay,
+            });
+            return null;
+        }
+    }
+
+    private isMemoryReadFailureError(err: unknown): boolean {
+        const message = err instanceof Error ? err.message : String(err);
+        return /failed to read memory|incomplete openocd read response|unexpected openocd read response|remote communication error|target disconnected/i.test(message);
+    }
+
     private async tryRecoverWatch(root: WatchNode): Promise<boolean> {
         if (this.listTopLevelMemberAccesses(root.expression).length === 0) {
             return false;
+        }
+        try {
+            await this.resolveRuntimePointerChainAddress(root);
+            root.error = undefined;
+            return true;
+        } catch (err: any) {
+            root.error = err instanceof Error ? err.message : String(err);
+            return false;
+        }
+    }
+
+    private async refreshPointerRootAddress(root: WatchNode): Promise<boolean> {
+        if (this.listTopLevelMemberAccesses(root.expression).length === 0) {
+            return true;
         }
         try {
             await this.resolveRuntimePointerChainAddress(root);
@@ -877,8 +998,9 @@ export class LiveWatchService implements vscode.Disposable {
     private async readPointerTargetValue(targetNode: WatchNode, pointerValue: number): Promise<boolean> {
         const prevValue = targetNode.value;
         const prevAddress = targetNode.address;
+        const targetSpanBytes = Math.max(targetNode.size, 4);
 
-        if (!this.isLikelyRamAddress(pointerValue)) {
+        if (!this.isLikelyRamRange(pointerValue, targetSpanBytes)) {
             return this.clearPointerTargetValues(targetNode);
         }
 
@@ -896,8 +1018,8 @@ export class LiveWatchService implements vscode.Disposable {
             }
 
             const wordCount = Math.ceil(targetNode.size / 4);
-            const words = await this.ocd.readMemory32(pointerValue, wordCount);
-            if (words.length === 0) {
+            const words = await this.readMemory32WithBackoff(targetNode, pointerValue, wordCount);
+            if (!words || words.length === 0) {
                 return false;
             }
 
@@ -912,8 +1034,8 @@ export class LiveWatchService implements vscode.Disposable {
         }
 
         const wordCount = Math.ceil(targetNode.size / 4);
-        const words = await this.ocd.readMemory32(pointerValue, wordCount);
-        if (words.length === 0) {
+        const words = await this.readMemory32WithBackoff(targetNode, pointerValue, wordCount);
+        if (!words || words.length === 0) {
             return false;
         }
 
@@ -959,6 +1081,13 @@ export class LiveWatchService implements vscode.Disposable {
             }
         }
         return null;
+    }
+
+    private clearReadBackoffForSubtree(node: WatchNode): void {
+        this.readFailureBackoff.delete(node.id);
+        for (const child of node.children) {
+            this.clearReadBackoffForSubtree(child);
+        }
     }
 
     // ── Persistence ────────────────────────────────────────────

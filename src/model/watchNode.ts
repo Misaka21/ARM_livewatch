@@ -35,6 +35,9 @@ export interface WatchNode {
     pointerDerefDepth?: number; // Auto-deref nesting depth for pointer chains
     pointerCompositePending?: boolean; // Composite pointer deref layout not resolved yet
     relativeAddress?: number; // Offset relative to pointer target base (for dynamic rebasing)
+    pointerBaseExpr?: string; // Root pointer expression used to resolve runtime base
+    pointerStorageAddress?: number; // Address where pointer value is stored
+    pointerBaseType?: string; // Cached pointer type name
 }
 
 /**

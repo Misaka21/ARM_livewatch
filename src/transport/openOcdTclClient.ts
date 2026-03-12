@@ -12,6 +12,7 @@ import * as net from 'net';
  */
 export class OpenOcdTclClient {
     private static readonly COMMAND_TIMEOUT_MS = 3000;
+    private static captureMarkerSeq = 0;
     private socket: net.Socket | null = null;
     private host: string;
     private port: number;
@@ -27,7 +28,7 @@ export class OpenOcdTclClient {
         reject: (reason: Error) => void;
     }> = [];
     private busy: boolean = false;
-    private commandStyle: 'unknown' | 'ocd' | 'capture' | 'plain' = 'unknown';
+    private commandStyle: 'unknown' | 'ocd' | 'capture' = 'unknown';
 
     constructor(host: string = '127.0.0.1', port: number = 6666) {
         this.host = host;
@@ -130,6 +131,14 @@ export class OpenOcdTclClient {
     }
 
     disconnect(): void {
+        if (this.pendingReject) {
+            this.rejectPendingCommand(new Error('Disconnected'));
+        }
+        if (this.commandQueue.length > 0) {
+            for (const item of this.commandQueue) {
+                item.reject(new Error('Disconnected'));
+            }
+        }
         if (this.socket) {
             this.socket.destroy();
             this.socket = null;
@@ -169,9 +178,6 @@ export class OpenOcdTclClient {
         if (this.commandStyle === 'capture') {
             return this.executeCaptureCommand(commandWithoutPrefix);
         }
-        if (this.commandStyle === 'plain') {
-            return this.execute(commandWithoutPrefix);
-        }
 
         // Unknown style: probe once and cache the best available quiet path.
         const ocdResp = await this.execute(`ocd_${commandWithoutPrefix}`);
@@ -186,8 +192,10 @@ export class OpenOcdTclClient {
             return captureResp;
         }
 
-        this.commandStyle = 'plain';
-        return this.execute(commandWithoutPrefix);
+        throw new Error(
+            `OpenOCD at ${this.endpoint} does not support quiet TCL commands (ocd_* / capture). ` +
+            'Refusing plain mdw/mww to avoid flooding Debug Console.'
+        );
     }
 
     /**
@@ -195,10 +203,24 @@ export class OpenOcdTclClient {
      * Wrap in `capture` to avoid flooding debug console with mdw/mdb log lines.
      */
     private executeCaptureCommand(commandWithoutPrefix: string): Promise<string> {
-        const escaped = commandWithoutPrefix
-            .replace(/\\/g, '\\\\')
-            .replace(/"/g, '\\"');
-        return this.execute(`capture "${escaped}"`);
+        // Prefix each capture with a unique marker so we can discard any
+        // leading noise before the actual command output.
+        const marker = `__livewatch_${++OpenOcdTclClient.captureMarkerSeq}__`;
+        return this.execute(`capture {echo ${marker}; ${commandWithoutPrefix}}`)
+            .then((response) => this.stripCaptureMarker(response, marker, commandWithoutPrefix));
+    }
+
+    private stripCaptureMarker(response: string, marker: string, command: string): string {
+        const idx = response.indexOf(marker);
+        if (idx < 0) {
+            throw new Error(
+                `Missing capture marker for OpenOCD command "${command}". Raw: ${response.trim()}`
+            );
+        }
+
+        let payload = response.substring(idx + marker.length);
+        payload = payload.replace(/^\r?\n/, '');
+        return payload;
     }
 
     private isInvalidCommandResponse(resp: string, marker?: string): boolean {
@@ -346,12 +368,16 @@ export class OpenOcdTclClient {
         const valueByAddress = new Map<number, number>();
         const lines = response.trim().split('\n');
         const memLineRegex = /^\s*0x([0-9a-fA-F]+)\s*:\s*(.+)$/;
+        let firstLineAddr: number | null = null;
 
         for (const line of lines) {
             const m = line.match(memLineRegex);
             if (!m) { continue; }
 
             let lineAddr = parseInt(m[1], 16) >>> 0;
+            if (firstLineAddr === null) {
+                firstLineAddr = lineAddr;
+            }
             const dataStr = m[2].trim();
             if (!dataStr) { continue; }
             const items = dataStr.split(/\s+/);
@@ -370,21 +396,36 @@ export class OpenOcdTclClient {
         }
 
         if (requestAddress !== undefined && requestCount !== undefined) {
+            if (requestCount <= 0) { return []; }
+            const normalizedRequestAddr = requestAddress >>> 0;
+            if (firstLineAddr === null || firstLineAddr !== normalizedRequestAddr) {
+                throw new Error(
+                    `Unexpected OpenOCD read start address ` +
+                    `(expected 0x${normalizedRequestAddr.toString(16)}, ` +
+                    `got ${firstLineAddr === null ? 'none' : `0x${firstLineAddr.toString(16)}`}). ` +
+                    `Raw: ${response.trim()}`
+                );
+            }
             const ordered: number[] = [];
             for (let i = 0; i < requestCount; i++) {
                 const addr = (requestAddress + i * unitBytes) >>> 0;
                 const value = valueByAddress.get(addr);
-                if (value === undefined) { break; }
+                if (value === undefined) {
+                    throw new Error(
+                        `Incomplete OpenOCD read response at 0x${addr.toString(16)} ` +
+                        `(requested ${requestCount} x ${unitBytes}-byte units from 0x${requestAddress.toString(16)}). ` +
+                        `Raw: ${response.trim()}`
+                    );
+                }
                 ordered.push(value);
             }
-            if (ordered.length > 0) {
-                return ordered;
-            }
+            return ordered;
         }
 
         if (valueByAddress.size === 0 && response.trim().length > 0) {
             throw new Error(`Unexpected OpenOCD read response: ${response.trim()}`);
         }
-        return Array.from(valueByAddress.values());
+        const entries = Array.from(valueByAddress.entries()).sort((a, b) => a[0] - b[0]);
+        return entries.map(([, value]) => value);
     }
 }

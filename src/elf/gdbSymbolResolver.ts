@@ -28,6 +28,23 @@ interface MiCommandResult {
     rawResult: string;
 }
 
+interface MiChildInfo {
+    name: string;
+    exp: string;
+    typeName: string;
+    numChild: number;
+    value: string;
+}
+
+interface MiNodeInfo {
+    typeName: string;
+    numChild: number;
+    value: string;
+    address: number;
+    size: number;
+    children: MiChildInfo[];
+}
+
 /**
  * Resolves variable addresses and struct layouts by invoking
  * `arm-none-eabi-gdb --interpreter=mi2` against an ELF file with DWARF debug info.
@@ -58,65 +75,30 @@ export class GdbSymbolResolver {
 
     /**
      * Resolve a variable name to a complete WatchNode tree.
-     * Steps:
-     *   1. `print &variable` → extract address
-     *   2. `ptype /o variable` → parse struct layout
+     * Primary path uses MI var-objects (quiet + structured), avoiding text parsing
+     * for print/whatis/ptype in normal watch resolution.
      */
     async resolve(variableName: string): Promise<WatchNode> {
         this.assertExpressionIsSafe(variableName);
-
-        const [addressRes, ptypeRes] = await this.runGdbMi([
-            this.miEvaluateExpression(`&(${variableName})`),
-            this.miConsoleCommand(`ptype /o (${variableName})`),
-        ]);
-
-        if (addressRes.cls === 'error') {
-            if (this.isSymbolMissingMessage(addressRes.message)) {
-                const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
-                node.error = 'Symbol not found';
-                return node;
-            }
-            throw this.classifyGdbFailure(addressRes.message, variableName);
-        }
-
-        const address = this.parseAddressFromMiValue(addressRes.value);
-        if (address === null) {
-            throw new GdbResolveFailure(
-                'parse_failed',
-                `Failed to parse address from GDB response for "${variableName}"`,
-            );
-        }
-
-        const ptypeOutput = ptypeRes.console;
-        if (ptypeRes.cls === 'error') {
-            if (this.isSymbolMissingMessage(ptypeRes.message)) {
-                const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
-                node.error = 'Symbol not found';
-                return node;
-            }
-            throw this.classifyGdbFailure(ptypeRes.message, variableName);
-        }
-
-        if (!ptypeOutput.trim()) {
-            const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
-            node.error = 'Failed to resolve type info';
-            return node;
-        }
-
-        const ptypeSection = this.extractPtypeOutput(ptypeOutput);
-        if (!ptypeSection) {
-            // Simple type — parse from raw ptype output.
-            const simpleType = this.parseSimpleType(ptypeOutput);
-            const size = this.guessSize(simpleType);
-            const node = createWatchNode(variableName, variableName, simpleType, address, size, true);
+        try {
+            const node = await this.buildNodeViaMi(variableName, variableName, true, 0);
             await this.attachEnumValueNames(node);
             return node;
+        } catch (err: any) {
+            if (err instanceof GdbResolveFailure) {
+                if (err.code === 'symbol_not_found') {
+                    const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
+                    node.error = 'Symbol not found';
+                    return node;
+                }
+                if (err.code === 'expression_invalid') {
+                    const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
+                    node.error = err.message;
+                    return node;
+                }
+            }
+            throw err;
         }
-
-        const node = this.parsePtypeO(ptypeSection, variableName, variableName, address, true, 0);
-        await this.attachEnumValueNames(node);
-        await this.attachStaticMemberValues(node);
-        return node;
     }
 
     /**
@@ -200,6 +182,307 @@ export class GdbSymbolResolver {
             }
         }
         return null;
+    }
+
+    private async buildNodeViaMi(
+        expression: string,
+        nodeName: string,
+        isRoot: boolean,
+        pointerDepth: number,
+    ): Promise<WatchNode> {
+        const info = await this.queryNodeViaMi(expression);
+        const node = createWatchNode(
+            nodeName,
+            expression,
+            info.typeName || 'unknown',
+            info.address,
+            info.size,
+            isRoot,
+        );
+
+        // Preserve value for static-like nodes that do not have a readable address.
+        if (node.address <= 0 && info.value && info.value !== '{...}' && info.value !== '[...]') {
+            node.value = info.value;
+        }
+
+        // Keep pointer fields as pointer nodes; defer one-level dereference to runtime
+        // so polling logic can rebase by live pointer values.
+        const nextPointerDepth = pointerDepth + 1;
+        if (this.shouldCreatePointerDerefChild(node.typeName, nextPointerDepth)) {
+            const pointeeType = this.normalizePointeeType(node.typeName);
+            const isScalarPointee = this.isScalarPointeeType(pointeeType);
+            const derefNode = createWatchNode(
+                `*${node.name}`,
+                this.composePointerDerefExpr(expression),
+                pointeeType,
+                0,
+                isScalarPointee ? this.guessSize(pointeeType) : 0,
+                false,
+            );
+            derefNode.pointerDeref = true;
+            derefNode.pointerDerefDepth = nextPointerDepth;
+            derefNode.pointerCompositePending = !isScalarPointee;
+            derefNode.relativeAddress = 0;
+            node.children.push(derefNode);
+            return node;
+        }
+
+        if (info.numChild <= 0 || info.children.length === 0) {
+            return node;
+        }
+
+        const childRuntimeInfo = await this.queryChildAddressSizeViaMi(expression, info.children);
+
+        for (const childInfo of info.children) {
+            const childExpr = this.composeChildExpr(expression, childInfo.exp);
+            const childName = this.displayNameFromMiChildExp(childInfo.exp);
+            const runtime = childRuntimeInfo.get(childInfo.exp);
+            const childAddr = runtime?.address ?? 0;
+            const childSize = runtime?.size ?? this.guessSize(childInfo.typeName);
+
+            if (childInfo.numChild <= 0 || this.isPointerType(childInfo.typeName)) {
+                const childNode = createWatchNode(
+                    childName,
+                    childExpr,
+                    childInfo.typeName || 'unknown',
+                    childAddr,
+                    childSize,
+                    false,
+                );
+                if (childAddr <= 0 && childInfo.value && childInfo.value !== '{...}' && childInfo.value !== '[...]') {
+                    childNode.value = childInfo.value;
+                }
+
+                const childNextPointerDepth = pointerDepth + 1;
+                if (this.shouldCreatePointerDerefChild(childNode.typeName, childNextPointerDepth)) {
+                    const pointeeType = this.normalizePointeeType(childNode.typeName);
+                    const isScalarPointee = this.isScalarPointeeType(pointeeType);
+                    const derefNode = createWatchNode(
+                        `*${childNode.name}`,
+                        this.composePointerDerefExpr(childExpr),
+                        pointeeType,
+                        0,
+                        isScalarPointee ? this.guessSize(pointeeType) : 0,
+                        false,
+                    );
+                    derefNode.pointerDeref = true;
+                    derefNode.pointerDerefDepth = childNextPointerDepth;
+                    derefNode.pointerCompositePending = !isScalarPointee;
+                    derefNode.relativeAddress = 0;
+                    childNode.children.push(derefNode);
+                }
+                node.children.push(childNode);
+                continue;
+            }
+
+            try {
+                const childNode = await this.buildNodeViaMi(
+                    childExpr,
+                    childName,
+                    false,
+                    pointerDepth,
+                );
+                node.children.push(childNode);
+            } catch (err: any) {
+                // Keep partial tree; mark problematic child as error node.
+                const fallback = createWatchNode(
+                    childName,
+                    childExpr,
+                    childInfo.typeName || 'unknown',
+                    0,
+                    0,
+                    false,
+                );
+                fallback.error = err instanceof Error ? err.message : String(err);
+                node.children.push(fallback);
+            }
+        }
+
+        // Recompute composite size from child range when available.
+        const inferred = this.inferCompositeSize(node);
+        if (inferred > 0) {
+            node.size = inferred;
+        }
+        return node;
+    }
+
+    private async queryNodeViaMi(expression: string): Promise<MiNodeInfo> {
+        const varName = 'v0';
+        const [createRes, listRes, addrRes, sizeRes] = await this.runGdbMi([
+            `-var-create ${varName} @ ${this.quoteMiString(expression)}`,
+            `-var-list-children --all-values ${this.quoteMiString(varName)}`,
+            this.miEvaluateExpression(`&(${expression})`),
+            this.miEvaluateExpression(`sizeof(${expression})`),
+            `-var-delete ${varName}`,
+        ]);
+
+        if (createRes.cls === 'error') {
+            throw await this.classifyVarCreateFailure(createRes.message, expression);
+        }
+
+        const typeName = this.normalizeTypeName(this.getMiField(createRes.rawResult, 'type') ?? 'unknown');
+        const numChild = this.parseIntField(this.getMiField(createRes.rawResult, 'numchild')) ?? 0;
+        const value = this.getMiField(createRes.rawResult, 'value') ?? '';
+        const children = listRes.cls === 'done'
+            ? this.parseMiChildren(listRes.rawResult)
+            : [];
+        const addr = addrRes.cls === 'done'
+            ? (this.parseAddressFromMiValue(addrRes.value) ?? 0)
+            : 0;
+        const parsedSize = sizeRes.cls === 'done'
+            ? this.parseIntegerFromMiValue(sizeRes.value)
+            : null;
+        const size = parsedSize !== null ? Math.max(0, parsedSize) : this.guessSize(typeName);
+
+        return {
+            typeName,
+            numChild,
+            value,
+            address: addr,
+            size,
+            children,
+        };
+    }
+
+    private parseMiChildren(rawResult: string): MiChildInfo[] {
+        const start = rawResult.indexOf('children=[');
+        if (start < 0) { return []; }
+        const openIdx = rawResult.indexOf('[', start);
+        if (openIdx < 0) { return []; }
+
+        const endIdx = this.findMatchingBracket(rawResult, openIdx, '[', ']');
+        if (endIdx < 0) { return []; }
+        const body = rawResult.slice(openIdx + 1, endIdx);
+        const children: MiChildInfo[] = [];
+
+        let i = 0;
+        while (i < body.length) {
+            const childStart = body.indexOf('child={', i);
+            if (childStart < 0) { break; }
+            const braceOpen = body.indexOf('{', childStart);
+            if (braceOpen < 0) { break; }
+            const braceClose = this.findMatchingBracket(body, braceOpen, '{', '}');
+            if (braceClose < 0) { break; }
+
+            const fragment = body.slice(braceOpen + 1, braceClose);
+            const name = this.getMiField(fragment, 'name') ?? '';
+            const exp = this.getMiField(fragment, 'exp') ?? '';
+            const typeName = this.normalizeTypeName(this.getMiField(fragment, 'type') ?? 'unknown');
+            const numChild = this.parseIntField(this.getMiField(fragment, 'numchild')) ?? 0;
+            const value = this.getMiField(fragment, 'value') ?? '';
+
+            if (name && exp) {
+                children.push({ name, exp, typeName, numChild, value });
+            }
+            i = braceClose + 1;
+        }
+
+        return children;
+    }
+
+    private async queryChildAddressSizeViaMi(
+        parentExpr: string,
+        children: MiChildInfo[],
+    ): Promise<Map<string, { address: number; size: number }>> {
+        const infoByExp = new Map<string, { address: number; size: number }>();
+        if (children.length === 0) {
+            return infoByExp;
+        }
+
+        const childExprs = children.map(ch => this.composeChildExpr(parentExpr, ch.exp));
+        const commands: string[] = [];
+        for (const expr of childExprs) {
+            commands.push(this.miEvaluateExpression(`&(${expr})`));
+            commands.push(this.miEvaluateExpression(`sizeof(${expr})`));
+        }
+
+        const results = await this.runGdbMi(commands);
+        for (let i = 0; i < children.length; i++) {
+            const addrRes = results[i * 2];
+            const sizeRes = results[i * 2 + 1];
+            const address = addrRes && addrRes.cls === 'done'
+                ? (this.parseAddressFromMiValue(addrRes.value) ?? 0)
+                : 0;
+            const parsedSize = sizeRes && sizeRes.cls === 'done'
+                ? this.parseIntegerFromMiValue(sizeRes.value)
+                : null;
+            const size = parsedSize !== null
+                ? Math.max(0, parsedSize)
+                : this.guessSize(children[i].typeName);
+            infoByExp.set(children[i].exp, { address, size });
+        }
+
+        return infoByExp;
+    }
+
+    private findMatchingBracket(input: string, openIdx: number, openCh: string, closeCh: string): number {
+        let depth = 0;
+        let inQuote = false;
+        let escaped = false;
+        for (let i = openIdx; i < input.length; i++) {
+            const ch = input[i];
+            if (inQuote) {
+                if (escaped) {
+                    escaped = false;
+                    continue;
+                }
+                if (ch === '\\') {
+                    escaped = true;
+                    continue;
+                }
+                if (ch === '"') {
+                    inQuote = false;
+                }
+                continue;
+            }
+            if (ch === '"') {
+                inQuote = true;
+                continue;
+            }
+            if (ch === openCh) {
+                depth++;
+                continue;
+            }
+            if (ch === closeCh) {
+                depth--;
+                if (depth === 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private composeChildExpr(parentExpr: string, childExp: string): string {
+        if (/^\d+$/.test(childExp)) {
+            return `(${parentExpr})[${childExp}]`;
+        }
+        return `(${parentExpr}).${childExp}`;
+    }
+
+    private displayNameFromMiChildExp(childExp: string): string {
+        if (/^\d+$/.test(childExp)) {
+            return `[${childExp}]`;
+        }
+        return childExp;
+    }
+
+    private inferCompositeSize(node: WatchNode): number {
+        if (node.address <= 0 || node.children.length === 0) {
+            return node.size;
+        }
+        let maxEnd = node.address;
+        for (const child of node.children) {
+            if (child.address <= 0 || child.size <= 0) { continue; }
+            const end = child.address + child.size;
+            if (end > maxEnd) {
+                maxEnd = end;
+            }
+        }
+        if (maxEnd <= node.address) {
+            return node.size;
+        }
+        return maxEnd - node.address;
     }
 
     // ── GDB process execution ──────────────────────────────────
@@ -421,6 +704,24 @@ export class GdbSymbolResolver {
         return this.decodeMiCString(m[1]);
     }
 
+    private parseIntField(value: string | null): number | null {
+        if (value === null || value === '') { return null; }
+        const parsed = parseInt(value, 10);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
+    private parseIntegerFromMiValue(value: string): number | null {
+        const m = value.match(/-?0x[0-9a-fA-F]+|-?\d+/);
+        if (!m) { return null; }
+        const token = m[0];
+        const parsed = token.startsWith('-0x')
+            ? -parseInt(token.slice(3), 16)
+            : token.startsWith('0x')
+                ? parseInt(token, 16)
+                : parseInt(token, 10);
+        return Number.isFinite(parsed) ? parsed : null;
+    }
+
     private decodeMiStreamToken(token: string): string {
         if (token.startsWith('"') && token.endsWith('"')) {
             return this.decodeMiCString(token.slice(1, -1));
@@ -445,10 +746,29 @@ export class GdbSymbolResolver {
     }
 
     private classifyGdbFailure(message: string, expression: string): GdbResolveFailure {
+        if (this.isSymbolMissingMessage(message)) {
+            return new GdbResolveFailure('symbol_not_found', `Symbol not found: ${expression}`);
+        }
         if (this.isExpressionInvalidMessage(message)) {
             return new GdbResolveFailure('expression_invalid', `Invalid expression "${expression}": ${message}`);
         }
         return new GdbResolveFailure('gdb_failed', `GDB failed for "${expression}": ${message}`);
+    }
+
+    private async classifyVarCreateFailure(message: string, expression: string): Promise<GdbResolveFailure> {
+        // MI var-create often reports a generic message. Probe address-eval once
+        // to obtain a specific diagnostic and classify accurately.
+        try {
+            const [probe] = await this.runGdbMi([
+                this.miEvaluateExpression(`&(${expression})`),
+            ]);
+            if (probe.cls === 'error') {
+                return this.classifyGdbFailure(probe.message || message, expression);
+            }
+        } catch {
+            // ignore probe failures and fall through to generic classification
+        }
+        return this.classifyGdbFailure(message, expression);
     }
 
     private isSymbolMissingMessage(message: string): boolean {
@@ -1006,11 +1326,15 @@ export class GdbSymbolResolver {
         if (nextPointerDepth > GdbSymbolResolver.MAX_AUTO_POINTER_DEREF_DEPTH) {
             return false;
         }
+        if (!this.isPointerType(typeName)) { return false; }
         const normalized = this.normalizeTypeName(typeName);
-        if (!normalized.includes('*')) { return false; }
         const pointee = this.normalizePointeeType(normalized).toLowerCase();
         if (!pointee || pointee === 'void') { return false; }
         return true;
+    }
+
+    private isPointerType(typeName: string): boolean {
+        return this.normalizeTypeName(typeName).includes('*');
     }
 
     private isScalarPointeeType(typeName: string): boolean {
