@@ -301,14 +301,12 @@ export class LiveWatchService implements vscode.Disposable {
      * (e.g. 0x2c). Recover the real address by reading the runtime pointer.
      */
     private async resolveRuntimePointerChainAddress(root: WatchNode): Promise<void> {
-        if (!root.expression.includes('->')) { return; }
+        const pointerExpr = await this.findPointerBaseExpression(root.expression);
+        if (!pointerExpr) { return; }
         if (this.isLikelyRamAddress(root.address)) { return; }
         if (!this.ocd.isConnected) {
             throw new Error('Pointer-chain expression needs active target connection');
         }
-
-        const pointerExpr = this.extractTopLevelArrowLhs(root.expression);
-        if (!pointerExpr) { return; }
 
         // `a->b` needs `a` to evaluate to a raw pointer at runtime. When ELF-only
         // resolution returns just a field offset for the full expression, recover the
@@ -390,10 +388,13 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private extractTopLevelArrowLhs(expression: string): string | null {
-        const arrowIdx = this.findTopLevelArrowIndex(expression);
-        if (arrowIdx < 0) { return null; }
-        const lhs = expression.slice(0, arrowIdx).trim();
-        return lhs || null;
+        const accesses = this.listTopLevelMemberAccesses(expression);
+        for (let i = accesses.length - 1; i >= 0; i--) {
+            if (accesses[i].operator === '->') {
+                return accesses[i].lhs;
+            }
+        }
+        return null;
     }
 
     private findTopLevelArrowIndex(expression: string): number {
@@ -422,6 +423,80 @@ export class LiveWatchService implements vscode.Disposable {
             }
         }
         return -1;
+    }
+
+    private extractTopLevelPointerMemberAccess(
+        expression: string,
+    ): { lhs: string; operator: '->' | '.' } | null {
+        const accesses = this.listTopLevelMemberAccesses(expression);
+        if (accesses.length === 0) { return null; }
+        return accesses[accesses.length - 1];
+    }
+
+    private listTopLevelMemberAccesses(
+        expression: string,
+    ): Array<{ lhs: string; operator: '->' | '.' }> {
+        let parenDepth = 0;
+        let bracketDepth = 0;
+        const accesses: Array<{ lhs: string; operator: '->' | '.' }> = [];
+
+        for (let i = 0; i < expression.length; i++) {
+            const ch = expression[i];
+            if (ch === '(') {
+                parenDepth++;
+                continue;
+            }
+            if (ch === ')') {
+                parenDepth = Math.max(0, parenDepth - 1);
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth++;
+                continue;
+            }
+            if (ch === ']') {
+                bracketDepth = Math.max(0, bracketDepth - 1);
+                continue;
+            }
+            if (parenDepth !== 0 || bracketDepth !== 0) {
+                continue;
+            }
+
+            if (ch === '-' && expression[i + 1] === '>') {
+                const lhs = expression.slice(0, i).trim();
+                if (lhs) {
+                    accesses.push({ lhs, operator: '->' });
+                }
+                i++;
+                continue;
+            }
+
+            if (ch === '.') {
+                const lhs = expression.slice(0, i).trim();
+                if (lhs) {
+                    accesses.push({ lhs, operator: '.' });
+                }
+            }
+        }
+
+        return accesses;
+    }
+
+    private async findPointerBaseExpression(expression: string): Promise<string | null> {
+        const accesses = this.listTopLevelMemberAccesses(expression);
+        if (accesses.length === 0) { return null; }
+
+        // Check from right to left: pick the nearest member-access lhs that is
+        // actually a pointer type (e.g. "gimbal.yaw_.driver_" -> "gimbal.yaw_").
+        for (let i = accesses.length - 1; i >= 0; i--) {
+            const lhs = accesses[i].lhs;
+            const typeName = await this.gdb.resolveType(lhs);
+            if (!typeName) { continue; }
+            if (this.isPointerType(typeName)) {
+                return lhs;
+            }
+        }
+        return null;
     }
 
     private async hydratePointerDerefLayouts(root: WatchNode): Promise<void> {
@@ -679,6 +754,7 @@ export class LiveWatchService implements vscode.Disposable {
      */
     private async readNodeValues(node: WatchNode): Promise<boolean> {
         if (node.address === undefined || node.address === null || node.size === 0) { return false; }
+        if (node.address <= 0) { return false; }
 
         const wordCount = Math.ceil(node.size / 4);
         const words = await this.ocd.readMemory32(node.address, wordCount);
@@ -690,7 +766,7 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private async tryRecoverWatch(root: WatchNode): Promise<boolean> {
-        if (!root.expression.includes('->')) {
+        if (this.listTopLevelMemberAccesses(root.expression).length === 0) {
             return false;
         }
         try {

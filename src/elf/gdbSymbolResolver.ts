@@ -1,16 +1,48 @@
-import { execFile, execFileSync } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import { WatchNode, createWatchNode } from '../model/watchNode';
 
+type GdbResolveFailureCode =
+    | 'symbol_not_found'
+    | 'expression_invalid'
+    | 'parse_failed'
+    | 'gdb_failed';
+
+class GdbResolveFailure extends Error {
+    readonly code: GdbResolveFailureCode;
+
+    constructor(code: GdbResolveFailureCode, message: string) {
+        super(message);
+        this.code = code;
+        this.name = 'GdbResolveFailure';
+    }
+}
+
+interface MiCommandResult {
+    cls: string;
+    message: string;
+    value: string;
+    console: string;
+    log: string;
+    target: string;
+    rawResult: string;
+}
+
 /**
  * Resolves variable addresses and struct layouts by invoking
- * `arm-none-eabi-gdb -batch` against an ELF file with DWARF debug info.
+ * `arm-none-eabi-gdb --interpreter=mi2` against an ELF file with DWARF debug info.
+ * MI command status allows us to distinguish:
+ *   - symbol not found
+ *   - invalid expression
+ *   - parser/internal failures
  */
 export class GdbSymbolResolver {
     private gdbPath: string;
     private elfPath: string;
     private enumValueCache = new Map<string, Record<string, string> | null>();
     private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
+    private static readonly GDB_TIMEOUT_MS = 10000;
+    private static readonly GDB_MAX_OUTPUT_BYTES = 1024 * 1024;
 
     constructor(gdbPath: string, elfPath: string) {
         this.gdbPath = gdbPath;
@@ -31,35 +63,57 @@ export class GdbSymbolResolver {
      *   2. `ptype /o variable` → parse struct layout
      */
     async resolve(variableName: string): Promise<WatchNode> {
-        const gdbCommands = [
-            `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-            `print &(${variableName})`,
-            `ptype /o (${variableName})`,
-        ];
+        this.assertExpressionIsSafe(variableName);
 
-        const output = await this.runGdb(gdbCommands);
+        const [addressRes, ptypeRes] = await this.runGdbMi([
+            this.miEvaluateExpression(`&(${variableName})`),
+            this.miConsoleCommand(`ptype /o (${variableName})`),
+        ]);
 
-        // Extract address from "print &variable"
-        const address = this.parseAddress(output, variableName);
+        if (addressRes.cls === 'error') {
+            if (this.isSymbolMissingMessage(addressRes.message)) {
+                const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
+                node.error = 'Symbol not found';
+                return node;
+            }
+            throw this.classifyGdbFailure(addressRes.message, variableName);
+        }
+
+        const address = this.parseAddressFromMiValue(addressRes.value);
         if (address === null) {
+            throw new GdbResolveFailure(
+                'parse_failed',
+                `Failed to parse address from GDB response for "${variableName}"`,
+            );
+        }
+
+        const ptypeOutput = ptypeRes.console;
+        if (ptypeRes.cls === 'error') {
+            if (this.isSymbolMissingMessage(ptypeRes.message)) {
+                const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
+                node.error = 'Symbol not found';
+                return node;
+            }
+            throw this.classifyGdbFailure(ptypeRes.message, variableName);
+        }
+
+        if (!ptypeOutput.trim()) {
             const node = createWatchNode(variableName, variableName, '???', 0, 0, true);
-            node.error = 'Symbol not found';
+            node.error = 'Failed to resolve type info';
             return node;
         }
 
-        // Parse type info from "ptype /o variable"
-        const ptypeOutput = this.extractPtypeOutput(output);
-        if (!ptypeOutput) {
-            // Simple type — get size from ptype without /o
-            const simpleType = this.parseSimpleType(output);
+        const ptypeSection = this.extractPtypeOutput(ptypeOutput);
+        if (!ptypeSection) {
+            // Simple type — parse from raw ptype output.
+            const simpleType = this.parseSimpleType(ptypeOutput);
             const size = this.guessSize(simpleType);
             const node = createWatchNode(variableName, variableName, simpleType, address, size, true);
             await this.attachEnumValueNames(node);
             return node;
         }
 
-        // Parse the struct/class layout
-        const node = this.parsePtypeO(ptypeOutput, variableName, variableName, address, true, 0);
+        const node = this.parsePtypeO(ptypeSection, variableName, variableName, address, true, 0);
         await this.attachEnumValueNames(node);
         await this.attachStaticMemberValues(node);
         return node;
@@ -69,11 +123,24 @@ export class GdbSymbolResolver {
      * Resolve only the address (for quick re-resolve after reflash).
      */
     async resolveAddress(variableName: string): Promise<number | null> {
-        const output = await this.runGdb([
-            `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-            `print &(${variableName})`,
+        this.assertExpressionIsSafe(variableName);
+        const [res] = await this.runGdbMi([
+            this.miEvaluateExpression(`&(${variableName})`),
         ]);
-        return this.parseAddress(output, variableName);
+        if (res.cls === 'error') {
+            if (this.isSymbolMissingMessage(res.message)) {
+                return null;
+            }
+            throw this.classifyGdbFailure(res.message, variableName);
+        }
+        const addr = this.parseAddressFromMiValue(res.value);
+        if (addr === null) {
+            throw new GdbResolveFailure(
+                'parse_failed',
+                `Failed to parse address from GDB response for "${variableName}"`,
+            );
+        }
+        return addr;
     }
 
     /**
@@ -81,11 +148,24 @@ export class GdbSymbolResolver {
      * Unlike `ptype /o`, this preserves pointer suffixes on top-level expressions.
      */
     async resolveType(variableName: string): Promise<string | null> {
-        const output = await this.runGdb([
-            `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-            `whatis ${variableName}`,
+        this.assertExpressionIsSafe(variableName);
+        const [res] = await this.runGdbMi([
+            this.miConsoleCommand(`whatis (${variableName})`),
         ]);
-        return this.parseWhatisType(output);
+        if (res.cls === 'error') {
+            if (this.isSymbolMissingMessage(res.message)) {
+                return null;
+            }
+            throw this.classifyGdbFailure(res.message, variableName);
+        }
+        const parsed = this.parseWhatisTypeFromConsole(res.console);
+        if (!parsed) {
+            throw new GdbResolveFailure(
+                'parse_failed',
+                `Failed to parse "whatis" output for "${variableName}"`,
+            );
+        }
+        return parsed;
     }
 
     /**
@@ -100,11 +180,16 @@ export class GdbSymbolResolver {
     ): Promise<WatchNode | null> {
         for (const candidate of this.buildCompositeTypeCandidates(typeName)) {
             try {
-                const output = await this.runGdb([
-                    `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-                    `ptype /o ${candidate}`,
+                const [res] = await this.runGdbMi([
+                    this.miConsoleCommand(`ptype /o ${candidate}`),
                 ]);
-                const ptypeOutput = this.extractPtypeOutput(output);
+                if (res.cls === 'error') {
+                    if (this.isSymbolMissingMessage(res.message) || this.isExpressionInvalidMessage(res.message)) {
+                        continue;
+                    }
+                    throw this.classifyGdbFailure(res.message, candidate);
+                }
+                const ptypeOutput = this.extractPtypeOutput(res.console);
                 if (!ptypeOutput) { continue; }
                 const root = this.parsePtypeO(ptypeOutput, nodeName, expression, 0, false, pointerDepth);
                 await this.attachEnumValueNames(root);
@@ -119,16 +204,14 @@ export class GdbSymbolResolver {
 
     // ── GDB process execution ──────────────────────────────────
 
-    private runGdb(commands: string[]): Promise<string> {
+    private runGdbMi(commands: string[]): Promise<MiCommandResult[]> {
         return new Promise((resolve, reject) => {
-            const args = ['-batch'];
-            for (const cmd of commands) {
-                args.push('-ex', cmd);
+            const resolvedGdb = this.resolveGdbPath();
+            const args = ['--interpreter=mi2', '-q', '-nx'];
+            if (this.elfPath) {
+                args.push(this.elfPath);
             }
 
-            const resolvedGdb = this.resolveGdbPath();
-
-            // Extend PATH so child process can find GDB and its dependencies
             const extraPaths = ['/opt/homebrew/bin', '/usr/local/bin', '/opt/local/bin'];
             const currentPath = process.env.PATH || '';
             const env = {
@@ -136,18 +219,60 @@ export class GdbSymbolResolver {
                 PATH: extraPaths.join(':') + ':' + currentPath,
             };
 
-            execFile(resolvedGdb, args, {
-                timeout: 10000,
-                maxBuffer: 1024 * 1024,
+            const child = spawn(resolvedGdb, args, {
                 env,
-            }, (error, stdout, stderr) => {
-                // GDB -batch exits 0 on success, may print warnings to stderr
-                if (error && !stdout) {
-                    reject(new Error(`GDB failed: ${error.message}\n${stderr}`));
-                    return;
-                }
-                resolve(stdout);
+                stdio: ['pipe', 'pipe', 'pipe'],
             });
+
+            let stdout = '';
+            let stderr = '';
+            const timeout = setTimeout(() => {
+                child.kill();
+                reject(new GdbResolveFailure('gdb_failed', `GDB timed out after ${GdbSymbolResolver.GDB_TIMEOUT_MS} ms`));
+            }, GdbSymbolResolver.GDB_TIMEOUT_MS);
+
+            child.stdout.setEncoding('utf8');
+            child.stderr.setEncoding('utf8');
+
+            child.stdout.on('data', (chunk: string) => {
+                stdout += chunk;
+                if (stdout.length > GdbSymbolResolver.GDB_MAX_OUTPUT_BYTES) {
+                    clearTimeout(timeout);
+                    child.kill();
+                    reject(new GdbResolveFailure('gdb_failed', 'GDB output exceeded buffer limit'));
+                }
+            });
+            child.stderr.on('data', (chunk: string) => {
+                stderr += chunk;
+                if (stderr.length > GdbSymbolResolver.GDB_MAX_OUTPUT_BYTES) {
+                    clearTimeout(timeout);
+                    child.kill();
+                    reject(new GdbResolveFailure('gdb_failed', 'GDB stderr exceeded buffer limit'));
+                }
+            });
+
+            child.on('error', (err) => {
+                clearTimeout(timeout);
+                reject(new GdbResolveFailure('gdb_failed', `Failed to launch GDB: ${err.message}`));
+            });
+
+            child.on('close', () => {
+                clearTimeout(timeout);
+                try {
+                    const parsed = this.parseMiOutput(stdout, commands.length);
+                    resolve(parsed);
+                } catch (err: any) {
+                    const detail = stderr ? `\n${stderr}` : '';
+                    reject(new GdbResolveFailure(
+                        'parse_failed',
+                        `Failed to parse GDB/MI output: ${err instanceof Error ? err.message : String(err)}${detail}`,
+                    ));
+                }
+            });
+
+            const script = commands.join('\n') + '\n-gdb-exit\n';
+            child.stdin.write(script);
+            child.stdin.end();
         });
     }
 
@@ -209,24 +334,135 @@ export class GdbSymbolResolver {
      *   $1 = (PidController *) 0x20001000 <speed_pid>
      *   $1 = (float *) 0x20001000
      */
-    private parseAddress(output: string, _varName: string): number | null {
-        // Look for hex address in the print output
-        const addrMatch = output.match(/\$\d+\s*=\s*\([^)]+\)\s*(0x[0-9a-fA-F]+)/);
-        if (addrMatch) {
-            return parseInt(addrMatch[1], 16);
-        }
-        // Fallback: any hex address after "= "
-        const fallback = output.match(/=\s*(0x[0-9a-fA-F]+)/);
-        if (fallback) {
-            return parseInt(fallback[1], 16);
-        }
-        return null;
+    private parseAddressFromMiValue(value: string): number | null {
+        const addrMatch = value.match(/0x[0-9a-fA-F]+/);
+        if (!addrMatch) { return null; }
+        const parsed = parseInt(addrMatch[0], 16);
+        return Number.isFinite(parsed) ? parsed : null;
     }
 
-    private parseWhatisType(output: string): string | null {
-        const match = output.match(/type\s*=\s*(.+)/);
+    private parseWhatisTypeFromConsole(output: string): string | null {
+        const match = output.match(/type\s*=\s*([^\n]+)/);
         if (!match) { return null; }
         return this.normalizeTypeName(match[1]);
+    }
+
+    private miEvaluateExpression(expression: string): string {
+        return `-data-evaluate-expression ${this.quoteMiString(expression)}`;
+    }
+
+    private miConsoleCommand(command: string): string {
+        return `-interpreter-exec console ${this.quoteMiString(command)}`;
+    }
+
+    private quoteMiString(value: string): string {
+        return `"${value
+            .replace(/\\/g, '\\\\')
+            .replace(/"/g, '\\"')
+            .replace(/\n/g, '\\n')
+            .replace(/\r/g, '\\r')}"`;
+    }
+
+    private parseMiOutput(output: string, commandCount: number): MiCommandResult[] {
+        const lines = output.split(/\r?\n/);
+        const results: MiCommandResult[] = [];
+        const pendingConsole: string[] = [];
+        const pendingLog: string[] = [];
+        const pendingTarget: string[] = [];
+
+        for (const rawLine of lines) {
+            const line = rawLine.trim();
+            if (!line) { continue; }
+            if (line === '(gdb)') { continue; }
+
+            const prefix = line[0];
+            if (prefix === '~' || prefix === '&' || prefix === '@') {
+                const decoded = this.decodeMiStreamToken(line.substring(1).trim());
+                if (prefix === '~') {
+                    pendingConsole.push(decoded);
+                } else if (prefix === '&') {
+                    pendingLog.push(decoded);
+                } else {
+                    pendingTarget.push(decoded);
+                }
+                continue;
+            }
+
+            if (prefix === '^') {
+                const clsMatch = line.match(/^\^([a-zA-Z-]+)/);
+                const cls = clsMatch ? clsMatch[1] : 'unknown';
+                results.push({
+                    cls,
+                    message: this.getMiField(line, 'msg') ?? '',
+                    value: this.getMiField(line, 'value') ?? '',
+                    console: pendingConsole.join(''),
+                    log: pendingLog.join(''),
+                    target: pendingTarget.join(''),
+                    rawResult: line,
+                });
+                pendingConsole.length = 0;
+                pendingLog.length = 0;
+                pendingTarget.length = 0;
+            }
+        }
+
+        // Last command is always `-gdb-exit`; drop its result.
+        const filtered = results.filter(r => r.cls !== 'exit');
+        if (filtered.length < commandCount) {
+            throw new Error(`expected ${commandCount} results, got ${filtered.length}`);
+        }
+        return filtered.slice(0, commandCount);
+    }
+
+    private getMiField(resultRecord: string, key: string): string | null {
+        const fieldRegex = new RegExp(`${key}=\"((?:\\\\.|[^\"\\\\])*)\"`);
+        const m = resultRecord.match(fieldRegex);
+        if (!m) { return null; }
+        return this.decodeMiCString(m[1]);
+    }
+
+    private decodeMiStreamToken(token: string): string {
+        if (token.startsWith('"') && token.endsWith('"')) {
+            return this.decodeMiCString(token.slice(1, -1));
+        }
+        return token;
+    }
+
+    private decodeMiCString(value: string): string {
+        try {
+            return JSON.parse(`"${value}"`);
+        } catch {
+            // Fallback C-like unescape for MI strings not valid JSON (e.g. octal escapes).
+            return value
+                .replace(/\\([0-7]{1,3})/g, (_, oct: string) => String.fromCharCode(parseInt(oct, 8)))
+                .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) => String.fromCharCode(parseInt(hex, 16)))
+                .replace(/\\n/g, '\n')
+                .replace(/\\r/g, '\r')
+                .replace(/\\t/g, '\t')
+                .replace(/\\"/g, '"')
+                .replace(/\\\\/g, '\\');
+        }
+    }
+
+    private classifyGdbFailure(message: string, expression: string): GdbResolveFailure {
+        if (this.isExpressionInvalidMessage(message)) {
+            return new GdbResolveFailure('expression_invalid', `Invalid expression "${expression}": ${message}`);
+        }
+        return new GdbResolveFailure('gdb_failed', `GDB failed for "${expression}": ${message}`);
+    }
+
+    private isSymbolMissingMessage(message: string): boolean {
+        return /no symbol\b|there is no member or method named\b|no type\b/i.test(message);
+    }
+
+    private isExpressionInvalidMessage(message: string): boolean {
+        return /syntax error|parse error|junk after end of expression|unexpected token/i.test(message);
+    }
+
+    private assertExpressionIsSafe(expression: string): void {
+        if (/[\r\n\x1a]/.test(expression)) {
+            throw new GdbResolveFailure('expression_invalid', 'Expression contains disallowed control characters');
+        }
     }
 
     // ── ptype /o parsing ───────────────────────────────────────
@@ -616,11 +852,16 @@ export class GdbSymbolResolver {
 
         for (const candidate of this.buildEnumTypeCandidates(enumTypeName)) {
             try {
-                const output = await this.runGdb([
-                    `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-                    `ptype ${candidate}`,
+                const [res] = await this.runGdbMi([
+                    this.miConsoleCommand(`ptype ${candidate}`),
                 ]);
-                const parsed = this.parseEnumMap(output);
+                if (res.cls === 'error') {
+                    if (this.isSymbolMissingMessage(res.message) || this.isExpressionInvalidMessage(res.message)) {
+                        continue;
+                    }
+                    throw this.classifyGdbFailure(res.message, candidate);
+                }
+                const parsed = this.parseEnumMap(res.console);
                 if (parsed && Object.keys(parsed).length > 0) {
                     this.enumValueCache.set(enumTypeName, parsed);
                     return parsed;
@@ -715,13 +956,12 @@ export class GdbSymbolResolver {
 
     private async resolveExpressionValue(expression: string): Promise<string | null> {
         try {
-            const output = await this.runGdb([
-                `file "${this.elfPath.replace(/"/g, '\\"')}"`,
-                `print ${expression}`,
+            this.assertExpressionIsSafe(expression);
+            const [res] = await this.runGdbMi([
+                this.miEvaluateExpression(expression),
             ]);
-            const m = output.match(/\$\d+\s*=\s*([^\n]+)/);
-            if (!m) { return null; }
-            return m[1].trim();
+            if (res.cls === 'error') { return null; }
+            return res.value ? res.value.trim() : null;
         } catch {
             return null;
         }
