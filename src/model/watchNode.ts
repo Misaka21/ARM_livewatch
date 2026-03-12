@@ -24,12 +24,14 @@ export interface WatchNode {
     children: WatchNode[];
     value: string;           // Formatted display value
     rawValue: number;        // Raw 32-bit word (for types <= 4 bytes)
+    hasRawValue: boolean;    // True when rawValue is populated from target memory
     displayFormat: DisplayFormat;
     expanded: boolean;
     isRoot: boolean;
     changed: boolean;        // Value changed since last poll
     error?: string;          // Error message if resolution failed
     enumValueNames?: Record<string, string>; // key: integer value (string), value: enum label
+    pointerDeref?: boolean;  // Synthetic child node for one-level pointer dereference
 }
 
 /**
@@ -71,6 +73,7 @@ export function createWatchNode(
         children: [],
         value: '',
         rawValue: 0,
+        hasRawValue: false,
         displayFormat: DisplayFormat.Auto,
         expanded: isRoot,
         isRoot,
@@ -123,8 +126,10 @@ export function formatValue(node: WatchNode, rawWord: number): string {
     const fmt = node.displayFormat;
     const type = node.typeName.replace(/\s+/g, ' ').trim().toLowerCase();
 
-    // Struct / class / union → no value for parent, only children
-    if (node.children.length > 0 && !type.includes('[')) {
+    // Struct / class / union → no value for parent, only children.
+    // Exception: pointer nodes may have children for deref-preview, but still
+    // should display their own pointer value.
+    if (node.children.length > 0 && !type.includes('[') && !type.includes('*')) {
         return '';
     }
 

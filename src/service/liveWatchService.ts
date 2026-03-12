@@ -259,9 +259,14 @@ export class LiveWatchService implements vscode.Disposable {
         node.error = message;
         node.value = '';
         node.rawValue = 0;
-        node.address = 0;
-        node.size = 0;
-        node.children = [];
+        node.hasRawValue = false;
+        // Keep parsed tree metadata when available so pointer-chain watches
+        // can recover automatically on later polls.
+        if (!source) {
+            node.address = 0;
+            node.size = 0;
+            node.children = [];
+        }
         node.expanded = true;
         return node;
     }
@@ -294,11 +299,6 @@ export class LiveWatchService implements vscode.Disposable {
     private async resolveRuntimePointerChainAddress(root: WatchNode): Promise<void> {
         if (!root.expression.includes('->')) { return; }
         if (this.isLikelyRamAddress(root.address)) { return; }
-        if (root.address >= LiveWatchService.MIN_VALID_ADDR) {
-            throw new Error(
-                `Resolved non-RAM address for "${root.expression}" (0x${root.address.toString(16)})`
-            );
-        }
         if (!this.ocd.isConnected) {
             throw new Error('Pointer-chain expression needs active target connection');
         }
@@ -307,27 +307,58 @@ export class LiveWatchService implements vscode.Disposable {
         const pointerExpr = root.expression.slice(0, firstArrowIdx).trim();
         if (!pointerExpr) { return; }
 
-        // Left side of `->` is a pointer expression by definition.
-        // Resolve its storage address, then read the runtime pointer value.
+        // `a->b` needs `a` to evaluate to a raw pointer at runtime. When ELF-only
+        // resolution returns just a field offset for the full expression, recover the
+        // base by reading the live pointer value from target memory.
         const pointerStorageAddr = await this.gdb.resolveAddress(pointerExpr);
         if (pointerStorageAddr === null || pointerStorageAddr < LiveWatchService.MIN_VALID_ADDR) {
             throw new Error(`Failed to resolve pointer base: ${pointerExpr}`);
         }
+        const pointerTypeName = await this.gdb.resolveType(pointerExpr);
+        if (!pointerTypeName) {
+            throw new Error(`Failed to resolve pointer type: ${pointerExpr}`);
+        }
+        if (!this.isPointerType(pointerTypeName)) {
+            throw new Error(
+                `Left side of "${root.expression}" is not a raw pointer ` +
+                `(${pointerExpr}: ${pointerTypeName}). operator-> proxies are not supported.`
+            );
+        }
 
-        const words = await this.ocd.readMemory32(pointerStorageAddr, 1);
-        if (words.length === 0) {
+        let pointerValue = 0;
+        let gotPointer = false;
+        // Retry a few times to avoid transient bad reads while target is running.
+        for (let attempt = 0; attempt < 3; attempt++) {
+            const words = await this.ocd.readMemory32(pointerStorageAddr, 1);
+            if (words.length > 0) {
+                pointerValue = words[0] >>> 0;
+                gotPointer = true;
+                if (this.isLikelyRamAddress(pointerValue)) {
+                    break;
+                }
+            }
+            if (attempt < 2) {
+                await new Promise(resolve => setTimeout(resolve, 15));
+            }
+        }
+        if (!gotPointer) {
             throw new Error(`Cannot read pointer value: ${pointerExpr}`);
         }
-        const pointerValue = words[0] >>> 0;
         if (!this.isLikelyRamAddress(pointerValue)) {
-            throw new Error(`Pointer "${pointerExpr}" is not a RAM address (0x${pointerValue.toString(16)})`);
+            throw new Error(
+                `Pointer "${pointerExpr}" resolved via ${this.formatHex(pointerStorageAddr)} ` +
+                `to non-RAM value ${this.formatHex(pointerValue)} ` +
+                `(ELF: ${this.getElfPath() || '<auto-detect failed>'}). ` +
+                'This usually means the running firmware does not match the ELF, ' +
+                'or the pointer has not been initialized yet.'
+            );
         }
-        this.shiftNodeAddress(root, pointerValue);
+        this.shiftNodeAddress(root, pointerValue - root.address);
     }
 
     private shiftNodeAddress(node: WatchNode, delta: number): void {
         // Synthetic/static nodes use address=0,size=0 and must not be rebased.
-        if (node.size > 0 || node.isRoot) {
+        if ((node.size > 0 || node.isRoot) && !node.pointerDeref) {
             node.address += delta;
         }
         for (const child of node.children) {
@@ -342,6 +373,14 @@ export class LiveWatchService implements vscode.Disposable {
             }
         }
         return false;
+    }
+
+    private isPointerType(typeName: string): boolean {
+        return typeName.replace(/\s+/g, ' ').trim().includes('*');
+    }
+
+    private formatHex(value: number): string {
+        return `0x${(value >>> 0).toString(16)}`;
     }
 
     removeWatch(nodeId: string): void {
@@ -376,12 +415,35 @@ export class LiveWatchService implements vscode.Disposable {
         const node = this.findNodeInList(nodeId);
         if (node) {
             node.displayFormat = format;
-            // Re-format the value
-            if (node.rawValue !== undefined) {
+            // Re-format only when we have a trustworthy raw value.
+            if (!node.hasRawValue) {
+                const inferred = this.inferRawValueFromDisplay(node);
+                if (inferred !== null) {
+                    node.rawValue = inferred;
+                    node.hasRawValue = true;
+                }
+            }
+            if (node.hasRawValue) {
                 node.value = formatValue(node, node.rawValue);
             }
             this.emitTree();
         }
+    }
+
+    private inferRawValueFromDisplay(node: WatchNode): number | null {
+        const current = (node.value || '').trim();
+        if (!current) { return null; }
+
+        // Enum-like display: "Type::Name (181)"
+        const inParen = current.match(/\((-?\d+)\)\s*$/);
+        if (inParen) {
+            const v = parseInt(inParen[1], 10);
+            if (!Number.isNaN(v)) {
+                return v >>> 0;
+            }
+        }
+
+        return parseWriteValue(current, node.typeName);
     }
 
     async writeValue(nodeId: string, newValueStr: string): Promise<void> {
@@ -450,7 +512,11 @@ export class LiveWatchService implements vscode.Disposable {
         try {
             let anyChanged = false;
             for (const root of this.watchList) {
-                if (root.error) { continue; }
+                if (root.error) {
+                    const recovered = await this.tryRecoverWatch(root);
+                    if (!recovered) { continue; }
+                    anyChanged = true;
+                }
                 const changed = await this.readNodeValues(root);
                 if (changed) { anyChanged = true; }
             }
@@ -490,7 +556,23 @@ export class LiveWatchService implements vscode.Disposable {
         const words = await this.ocd.readMemory32(node.address, wordCount);
         if (words.length === 0) { return false; }
 
-        return this.applyValues(node, words, node.address);
+        const changedDirect = this.applyValues(node, words, node.address);
+        const changedDeref = await this.updatePointerDerefValues(node);
+        return changedDirect || changedDeref;
+    }
+
+    private async tryRecoverWatch(root: WatchNode): Promise<boolean> {
+        if (!root.expression.includes('->')) {
+            return false;
+        }
+        try {
+            await this.resolveRuntimePointerChainAddress(root);
+            root.error = undefined;
+            return true;
+        } catch (err: any) {
+            root.error = err instanceof Error ? err.message : String(err);
+            return false;
+        }
     }
 
     /**
@@ -503,6 +585,7 @@ export class LiveWatchService implements vscode.Disposable {
         if (node.children.length === 0) {
             if (node.size <= 0 || node.address <= 0) {
                 node.changed = false;
+                node.hasRawValue = false;
                 return false;
             }
             // Leaf node — extract value from the word array
@@ -521,6 +604,7 @@ export class LiveWatchService implements vscode.Disposable {
 
                 const prevRaw = node.rawValue;
                 node.rawValue = rawWord;
+                node.hasRawValue = true;
                 const newValue = formatValue(node, rawWord);
 
                 if (node.value !== newValue) {
@@ -532,15 +616,93 @@ export class LiveWatchService implements vscode.Disposable {
                 node.value = newValue;
             }
         } else {
-            // Parent node — recurse into children
-            node.changed = false;
+            // Pointer parent with synthetic deref child should still show its own pointer value.
+            const isPointerParent = node.typeName.includes('*');
+            if (isPointerParent && node.size > 0 && node.address > 0) {
+                const byteOffset = node.address - blockBase;
+                const wordIndex = Math.floor(byteOffset / 4);
+                if (wordIndex >= 0 && wordIndex < words.length) {
+                    const rawWord = words[wordIndex] >>> 0;
+                    node.rawValue = rawWord;
+                    node.hasRawValue = true;
+                    const newValue = formatValue(node, rawWord);
+                    if (node.value !== newValue) {
+                        node.changed = true;
+                        anyChanged = true;
+                    } else {
+                        node.changed = false;
+                    }
+                    node.value = newValue;
+                }
+            } else {
+                node.changed = false;
+            }
+
+            // Parent node — recurse into regular children
             for (const child of node.children) {
+                if (child.pointerDeref) { continue; }
                 const childChanged = this.applyValues(child, words, blockBase);
                 if (childChanged) { anyChanged = true; }
             }
         }
 
         return anyChanged;
+    }
+
+    private async updatePointerDerefValues(node: WatchNode): Promise<boolean> {
+        let anyChanged = false;
+
+        const derefChildren = node.children.filter(c => c.pointerDeref);
+        if (derefChildren.length > 0) {
+            const pointerValue = node.rawValue >>> 0;
+            for (const deref of derefChildren) {
+                const changed = await this.readPointerTargetValue(deref, pointerValue);
+                if (changed) { anyChanged = true; }
+            }
+        }
+
+        for (const child of node.children) {
+            if (child.pointerDeref) { continue; }
+            const changed = await this.updatePointerDerefValues(child);
+            if (changed) { anyChanged = true; }
+        }
+
+        return anyChanged;
+    }
+
+    private async readPointerTargetValue(targetNode: WatchNode, pointerValue: number): Promise<boolean> {
+        const prevValue = targetNode.value;
+        const prevAddress = targetNode.address;
+
+        if (!this.isLikelyRamAddress(pointerValue) || targetNode.size <= 0) {
+            targetNode.address = 0;
+            targetNode.value = '';
+            targetNode.rawValue = 0;
+            targetNode.hasRawValue = false;
+            targetNode.changed = prevValue !== '' || prevAddress !== 0;
+            return targetNode.changed;
+        }
+
+        const wordCount = Math.ceil(targetNode.size / 4);
+        const words = await this.ocd.readMemory32(pointerValue, wordCount);
+        if (words.length === 0) {
+            return false;
+        }
+
+        let rawWord = words[0] >>> 0;
+        if (targetNode.size === 1) {
+            rawWord = rawWord & 0xFF;
+        } else if (targetNode.size === 2) {
+            rawWord = rawWord & 0xFFFF;
+        }
+
+        targetNode.address = pointerValue;
+        targetNode.rawValue = rawWord;
+        targetNode.hasRawValue = true;
+        const newValue = formatValue(targetNode, rawWord);
+        targetNode.changed = newValue !== prevValue || targetNode.address !== prevAddress;
+        targetNode.value = newValue;
+        return targetNode.changed;
     }
 
     // ── Node lookup helpers ────────────────────────────────────

@@ -75,6 +75,18 @@ export class GdbSymbolResolver {
         return this.parseAddress(output, variableName);
     }
 
+    /**
+     * Resolve the compact type name for an expression using `whatis`.
+     * Unlike `ptype /o`, this preserves pointer suffixes on top-level expressions.
+     */
+    async resolveType(variableName: string): Promise<string | null> {
+        const output = await this.runGdb([
+            `file "${this.elfPath.replace(/"/g, '\\"')}"`,
+            `whatis ${variableName}`,
+        ]);
+        return this.parseWhatisType(output);
+    }
+
     // ── GDB process execution ──────────────────────────────────
 
     private runGdb(commands: string[]): Promise<string> {
@@ -179,6 +191,12 @@ export class GdbSymbolResolver {
             return parseInt(fallback[1], 16);
         }
         return null;
+    }
+
+    private parseWhatisType(output: string): string | null {
+        const match = output.match(/type\s*=\s*(.+)/);
+        if (!match) { return null; }
+        return this.normalizeTypeName(match[1]);
     }
 
     // ── ptype /o parsing ───────────────────────────────────────
@@ -437,6 +455,19 @@ export class GdbSymbolResolver {
                         fieldName, fieldExpr, this.normalizeTypeName(typeName),
                         fieldAddr, size, false,
                     );
+                    if (this.shouldCreatePointerDerefChild(typeName)) {
+                        const pointeeType = this.normalizePointeeType(typeName);
+                        const derefNode = createWatchNode(
+                            `*${fieldName}`,
+                            `*(${fieldExpr})`,
+                            pointeeType,
+                            0,
+                            this.guessSize(pointeeType),
+                            false,
+                        );
+                        derefNode.pointerDeref = true;
+                        node.children.push(derefNode);
+                    }
                     parent.children.push(node);
                 }
 
@@ -668,5 +699,43 @@ export class GdbSymbolResolver {
             if (c) { unique.add(c); }
         }
         return Array.from(unique);
+    }
+
+    private shouldCreatePointerDerefChild(typeName: string): boolean {
+        const normalized = this.normalizeTypeName(typeName);
+        if (!normalized.includes('*')) { return false; }
+        const pointee = this.normalizePointeeType(normalized).toLowerCase();
+        // Keep it conservative: only dereference plain scalar POD-like targets.
+        return (
+            pointee === 'float' ||
+            pointee === 'double' ||
+            pointee === 'bool' ||
+            pointee === '_bool' ||
+            pointee === 'char' ||
+            pointee === 'signed char' ||
+            pointee === 'unsigned char' ||
+            pointee === 'int8_t' ||
+            pointee === 'uint8_t' ||
+            pointee === 'int16_t' ||
+            pointee === 'uint16_t' ||
+            pointee === 'int32_t' ||
+            pointee === 'uint32_t' ||
+            pointee === 'int' ||
+            pointee === 'unsigned int' ||
+            pointee === 'short' ||
+            pointee === 'unsigned short' ||
+            pointee === 'long' ||
+            pointee === 'unsigned long' ||
+            pointee.startsWith('enum ')
+        );
+    }
+
+    private normalizePointeeType(typeName: string): string {
+        let t = this.normalizeTypeName(typeName);
+        t = t.replace(/\s*\*+\s*$/, '');
+        t = t.replace(/\b(const|volatile)\b/g, ' ');
+        t = this.normalizeTypeName(t);
+        t = t.replace(/^(class|struct)\s+/, '');
+        return this.normalizeTypeName(t);
     }
 }

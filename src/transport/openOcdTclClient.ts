@@ -224,7 +224,7 @@ export class OpenOcdTclClient {
     async readMemory32(address: number, wordCount: number): Promise<number[]> {
         const addrHex = '0x' + address.toString(16);
         const response = await this.executeOcd(`mdw ${addrHex} ${wordCount}`);
-        return this.parseMdwResponse(response);
+        return this.parseMdwResponse(response, address, wordCount, 4);
     }
 
     /**
@@ -233,7 +233,7 @@ export class OpenOcdTclClient {
     async readMemory16(address: number, halfwordCount: number): Promise<number[]> {
         const addrHex = '0x' + address.toString(16);
         const response = await this.executeOcd(`mdh ${addrHex} ${halfwordCount}`);
-        return this.parseMdwResponse(response);
+        return this.parseMdwResponse(response, address, halfwordCount, 2);
     }
 
     /**
@@ -242,7 +242,7 @@ export class OpenOcdTclClient {
     async readMemory8(address: number, byteCount: number): Promise<number[]> {
         const addrHex = '0x' + address.toString(16);
         const response = await this.executeOcd(`mdb ${addrHex} ${byteCount}`);
-        return this.parseMdwResponse(response);
+        return this.parseMdwResponse(response, address, byteCount, 1);
     }
 
     /**
@@ -277,30 +277,58 @@ export class OpenOcdTclClient {
      * Format: "0x20001000: 41700000 3e4ccccd 00000000 ..."
      * Can also be multiple lines for large reads.
      */
-    private parseMdwResponse(response: string): number[] {
+    private parseMdwResponse(
+        response: string,
+        requestAddress?: number,
+        requestCount?: number,
+        unitBytes: number = 4,
+    ): number[] {
         if (/invalid command name/i.test(response)) {
             throw new Error(response.trim());
         }
 
-        const values: number[] = [];
+        const valueByAddress = new Map<number, number>();
         const lines = response.trim().split('\n');
+        const memLineRegex = /^\s*0x([0-9a-fA-F]+)\s*:\s*(.+)$/;
+
         for (const line of lines) {
-            // Remove address prefix "0xADDR: "
-            const colonIdx = line.indexOf(':');
-            if (colonIdx === -1) { continue; }
-            const dataStr = line.substring(colonIdx + 1).trim();
+            const m = line.match(memLineRegex);
+            if (!m) { continue; }
+
+            let lineAddr = parseInt(m[1], 16) >>> 0;
+            const dataStr = m[2].trim();
             if (!dataStr) { continue; }
-            const words = dataStr.split(/\s+/);
-            for (const w of words) {
-                const v = parseInt(w, 16);
-                if (!isNaN(v)) {
-                    values.push(v);
+            const items = dataStr.split(/\s+/);
+            for (const item of items) {
+                const token = item.replace(/^0x/i, '');
+                if (!/^[0-9a-fA-F]+$/.test(token)) {
+                    lineAddr = (lineAddr + unitBytes) >>> 0;
+                    continue;
                 }
+                const v = parseInt(token, 16);
+                if (!isNaN(v)) {
+                    valueByAddress.set(lineAddr, v >>> 0);
+                }
+                lineAddr = (lineAddr + unitBytes) >>> 0;
             }
         }
-        if (values.length === 0 && response.trim().length > 0) {
+
+        if (requestAddress !== undefined && requestCount !== undefined) {
+            const ordered: number[] = [];
+            for (let i = 0; i < requestCount; i++) {
+                const addr = (requestAddress + i * unitBytes) >>> 0;
+                const value = valueByAddress.get(addr);
+                if (value === undefined) { break; }
+                ordered.push(value);
+            }
+            if (ordered.length > 0) {
+                return ordered;
+            }
+        }
+
+        if (valueByAddress.size === 0 && response.trim().length > 0) {
             throw new Error(`Unexpected OpenOCD read response: ${response.trim()}`);
         }
-        return values;
+        return Array.from(valueByAddress.values());
     }
 }
