@@ -1,6 +1,8 @@
 import { execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
-import { WatchNode, createWatchNode } from '../model/watchNode';
+import {
+    WatchNode, ScalarType, createWatchNode, floatingType, scalarTypeFromName, normalizeScalarTypeName,
+} from '../model/watchNode';
 
 type GdbResolveFailureCode =
     | 'symbol_not_found'
@@ -57,6 +59,7 @@ export class GdbSymbolResolver {
     private gdbPath: string;
     private elfPath: string;
     private enumValueCache = new Map<string, Record<string, string> | null>();
+    private targetByteOrder?: 'little' | 'big';
     private static readonly MAX_AUTO_POINTER_DEREF_DEPTH = 3;
     private static readonly GDB_TIMEOUT_MS = 10000;
     private static readonly GDB_MAX_OUTPUT_BYTES = 1024 * 1024;
@@ -71,6 +74,7 @@ export class GdbSymbolResolver {
         this.elfPath = elfPath;
         this.resolvedGdbCache = null;
         this.enumValueCache.clear();
+        this.targetByteOrder = undefined;
     }
 
     /**
@@ -82,6 +86,7 @@ export class GdbSymbolResolver {
         this.assertExpressionIsSafe(variableName);
         try {
             const node = await this.buildNodeViaMi(variableName, variableName, true, 0);
+            await this.attachScalarTypes(node);
             await this.attachEnumValueNames(node);
             return node;
         } catch (err: any) {
@@ -174,6 +179,7 @@ export class GdbSymbolResolver {
                 const ptypeOutput = this.extractPtypeOutput(res.console);
                 if (!ptypeOutput) { continue; }
                 const root = this.parsePtypeO(ptypeOutput, nodeName, expression, 0, false, pointerDepth);
+                await this.attachScalarTypes(root);
                 await this.attachEnumValueNames(root);
                 await this.attachStaticMemberValues(root);
                 return root;
@@ -211,12 +217,14 @@ export class GdbSymbolResolver {
         if (this.shouldCreatePointerDerefChild(node.typeName, nextPointerDepth)) {
             const pointeeType = this.normalizePointeeType(node.typeName);
             const isScalarPointee = this.isScalarPointeeType(pointeeType);
+            let derefSize = 0;
+            if (isScalarPointee) { derefSize = this.guessSize(pointeeType); }
             const derefNode = createWatchNode(
                 `*${node.name}`,
                 this.composePointerDerefExpr(expression),
                 pointeeType,
                 0,
-                isScalarPointee ? this.guessSize(pointeeType) : 0,
+                derefSize,
                 false,
             );
             derefNode.pointerDeref = true;
@@ -257,12 +265,14 @@ export class GdbSymbolResolver {
                 if (this.shouldCreatePointerDerefChild(childNode.typeName, childNextPointerDepth)) {
                     const pointeeType = this.normalizePointeeType(childNode.typeName);
                     const isScalarPointee = this.isScalarPointeeType(pointeeType);
+                    let derefSize = 0;
+                    if (isScalarPointee) { derefSize = this.guessSize(pointeeType); }
                     const derefNode = createWatchNode(
                         `*${childNode.name}`,
                         this.composePointerDerefExpr(childExpr),
                         pointeeType,
                         0,
-                        isScalarPointee ? this.guessSize(pointeeType) : 0,
+                        derefSize,
                         false,
                     );
                     derefNode.pointerDeref = true;
@@ -293,7 +303,8 @@ export class GdbSymbolResolver {
                     0,
                     false,
                 );
-                fallback.error = err instanceof Error ? err.message : String(err);
+                if (err instanceof Error) { fallback.error = err.message; }
+                else { fallback.error = String(err); }
                 node.children.push(fallback);
             }
         }
@@ -323,16 +334,15 @@ export class GdbSymbolResolver {
         const typeName = this.normalizeTypeName(this.getMiField(createRes.rawResult, 'type') ?? 'unknown');
         const numChild = this.parseIntField(this.getMiField(createRes.rawResult, 'numchild')) ?? 0;
         const value = this.getMiField(createRes.rawResult, 'value') ?? '';
-        const children = listRes.cls === 'done'
-            ? this.parseMiChildren(listRes.rawResult)
-            : [];
-        const addr = addrRes.cls === 'done'
-            ? (this.parseAddressFromMiValue(addrRes.value) ?? 0)
-            : 0;
-        const parsedSize = sizeRes.cls === 'done'
-            ? this.parseIntegerFromMiValue(sizeRes.value)
-            : null;
-        const size = parsedSize !== null ? Math.max(0, parsedSize) : this.guessSize(typeName);
+        let children: MiChildInfo[] = [];
+        if (listRes.cls === 'done') { children = this.parseMiChildren(listRes.rawResult); }
+        let addr = 0;
+        if (addrRes.cls === 'done') { addr = this.parseAddressFromMiValue(addrRes.value) ?? 0; }
+        let parsedSize: number | null = null;
+        if (sizeRes.cls === 'done') { parsedSize = this.parseIntegerFromMiValue(sizeRes.value); }
+        let size: number;
+        if (parsedSize !== null) { size = Math.max(0, parsedSize); }
+        else { size = this.guessSize(typeName); }
 
         return {
             typeName,
@@ -400,15 +410,17 @@ export class GdbSymbolResolver {
         for (let i = 0; i < children.length; i++) {
             const addrRes = results[i * 2];
             const sizeRes = results[i * 2 + 1];
-            const address = addrRes && addrRes.cls === 'done'
-                ? (this.parseAddressFromMiValue(addrRes.value) ?? 0)
-                : 0;
-            const parsedSize = sizeRes && sizeRes.cls === 'done'
-                ? this.parseIntegerFromMiValue(sizeRes.value)
-                : null;
-            const size = parsedSize !== null
-                ? Math.max(0, parsedSize)
-                : this.guessSize(children[i].typeName);
+            let address = 0;
+            if (addrRes && addrRes.cls === 'done') {
+                address = this.parseAddressFromMiValue(addrRes.value) ?? 0;
+            }
+            let parsedSize: number | null = null;
+            if (sizeRes && sizeRes.cls === 'done') {
+                parsedSize = this.parseIntegerFromMiValue(sizeRes.value);
+            }
+            let size: number;
+            if (parsedSize !== null) { size = Math.max(0, parsedSize); }
+            else { size = this.guessSize(children[i].typeName); }
             infoByExp.set(children[i].exp, { address, size });
         }
 
@@ -545,10 +557,14 @@ export class GdbSymbolResolver {
                     const parsed = this.parseMiOutput(stdout, commands.length);
                     resolve(parsed);
                 } catch (err: any) {
-                    const detail = stderr ? `\n${stderr}` : '';
+                    let detail = '';
+                    if (stderr) { detail = `\n${stderr}`; }
+                    let message: string;
+                    if (err instanceof Error) { message = err.message; }
+                    else { message = String(err); }
                     reject(new GdbResolveFailure(
                         'parse_failed',
-                        `Failed to parse GDB/MI output: ${err instanceof Error ? err.message : String(err)}${detail}`,
+                        `Failed to parse GDB/MI output: ${message}${detail}`,
                     ));
                 }
             });
@@ -621,7 +637,8 @@ export class GdbSymbolResolver {
         const addrMatch = value.match(/0x[0-9a-fA-F]+/);
         if (!addrMatch) { return null; }
         const parsed = parseInt(addrMatch[0], 16);
-        return Number.isFinite(parsed) ? parsed : null;
+        if (Number.isFinite(parsed)) { return parsed; }
+        return null;
     }
 
     private parseWhatisTypeFromConsole(output: string): string | null {
@@ -673,7 +690,8 @@ export class GdbSymbolResolver {
 
             if (prefix === '^') {
                 const clsMatch = line.match(/^\^([a-zA-Z-]+)/);
-                const cls = clsMatch ? clsMatch[1] : 'unknown';
+                let cls = 'unknown';
+                if (clsMatch) { cls = clsMatch[1]; }
                 results.push({
                     cls,
                     message: this.getMiField(line, 'msg') ?? '',
@@ -707,19 +725,20 @@ export class GdbSymbolResolver {
     private parseIntField(value: string | null): number | null {
         if (value === null || value === '') { return null; }
         const parsed = parseInt(value, 10);
-        return Number.isFinite(parsed) ? parsed : null;
+        if (Number.isFinite(parsed)) { return parsed; }
+        return null;
     }
 
     private parseIntegerFromMiValue(value: string): number | null {
         const m = value.match(/-?0x[0-9a-fA-F]+|-?\d+/);
         if (!m) { return null; }
         const token = m[0];
-        const parsed = token.startsWith('-0x')
-            ? -parseInt(token.slice(3), 16)
-            : token.startsWith('0x')
-                ? parseInt(token, 16)
-                : parseInt(token, 10);
-        return Number.isFinite(parsed) ? parsed : null;
+        let parsed: number;
+        if (token.startsWith('-0x')) { parsed = -parseInt(token.slice(3), 16); }
+        else if (token.startsWith('0x')) { parsed = parseInt(token, 16); }
+        else { parsed = parseInt(token, 10); }
+        if (Number.isFinite(parsed)) { return parsed; }
+        return null;
     }
 
     private decodeMiStreamToken(token: string): string {
@@ -854,13 +873,15 @@ export class GdbSymbolResolver {
 
         // Extract top-level type name
         const typeMatch = lines[0].match(/type\s*=\s*(class|struct|union)\s+(.+?)\s*\{/);
-        const topTypeName = typeMatch ? this.normalizeTypeName(typeMatch[2]) : nodeName;
+        let topTypeName = nodeName;
+        if (typeMatch) { topTypeName = this.normalizeTypeName(typeMatch[2]); }
 
         // Extract top-level total size (use the last match, nested types also emit this line)
         const totalSizeMatches = [...ptypeOutput.matchAll(/total size \(bytes\):\s+(\d+)/g)];
-        const totalSize = totalSizeMatches.length > 0
-            ? parseInt(totalSizeMatches[totalSizeMatches.length - 1][1])
-            : 0;
+        let totalSize = 0;
+        if (totalSizeMatches.length > 0) {
+            totalSize = parseInt(totalSizeMatches[totalSizeMatches.length - 1][1]);
+        }
 
         const root = createWatchNode(nodeName, expression, topTypeName, baseAddress, totalSize, isRoot);
 
@@ -912,7 +933,8 @@ export class GdbSymbolResolver {
             if (staticMatch) {
                 const staticType = this.normalizeTypeName(staticMatch[1]);
                 const fieldName = staticMatch[2];
-                const arraySize = staticMatch[4] ? parseInt(staticMatch[4]) : 0;
+                let arraySize = 0;
+                if (staticMatch[4]) { arraySize = parseInt(staticMatch[4]); }
                 const staticExpr = `${scopeTypeName}::${fieldName}`;
 
                 if (arraySize > 0) {
@@ -1013,9 +1035,11 @@ export class GdbSymbolResolver {
                 const relOffset = Math.max(0, absOffset - parentOffset);
                 const size = parseInt(fieldMatch[2]);
                 let typeName = fieldMatch[3].trim();
-                const ptrOrRef = fieldMatch[4] ? fieldMatch[4].trim() : '';
+                let ptrOrRef = '';
+                if (fieldMatch[4]) { ptrOrRef = fieldMatch[4].trim(); }
                 const fieldName = fieldMatch[5];
-                const arraySize = fieldMatch[7] ? parseInt(fieldMatch[7]) : 0;
+                let arraySize = 0;
+                if (fieldMatch[7]) { arraySize = parseInt(fieldMatch[7]); }
 
                 if (ptrOrRef) {
                     typeName = `${typeName} ${ptrOrRef}`.trim();
@@ -1052,12 +1076,14 @@ export class GdbSymbolResolver {
                     if (this.shouldCreatePointerDerefChild(normalizedType, nextPointerDepth)) {
                         const pointeeType = this.normalizePointeeType(normalizedType);
                         const isScalarPointee = this.isScalarPointeeType(pointeeType);
+                        let derefSize = 0;
+                        if (isScalarPointee) { derefSize = this.guessSize(pointeeType); }
                         const derefNode = createWatchNode(
                             `*${fieldName}`,
                             this.composePointerDerefExpr(fieldExpr),
                             pointeeType,
                             0,
-                            isScalarPointee ? this.guessSize(pointeeType) : 0,
+                            derefSize,
                             false,
                         );
                         derefNode.pointerDeref = true;
@@ -1107,9 +1133,11 @@ export class GdbSymbolResolver {
             if (closeMatch) {
                 depth--;
                 if (depth === 0) {
+                    let arraySize = 0;
+                    if (closeMatch[3]) { arraySize = parseInt(closeMatch[3]); }
                     return {
                         name: closeMatch[1],
-                        arraySize: closeMatch[3] ? parseInt(closeMatch[3]) : 0,
+                        arraySize,
                         endLine: i,
                     };
                 }
@@ -1145,10 +1173,110 @@ export class GdbSymbolResolver {
 
     private applyEnumMap(node: WatchNode, enumTypeName: string, map: Record<string, string>): void {
         if (this.normalizeTypeName(node.typeName) === enumTypeName) {
-            node.enumValueNames = map;
+            node.enumValueNames = this.normalizeEnumMap(node, map);
         }
         for (const child of node.children) {
             this.applyEnumMap(child, enumTypeName, map);
+        }
+    }
+
+    private normalizeEnumMap(node: WatchNode, map: Record<string, string>): Record<string, string> {
+        const type = node.scalarType;
+        if (type?.kind !== 'enum' || ![1, 2, 4, 8].includes(node.size)) { return map; }
+        const normalized: Record<string, string> = {};
+        for (const [key, label] of Object.entries(map)) {
+            // Some GDB builds print UINT64_MAX enumerators as -1, even for unsigned enums.
+            let value = BigInt(key);
+            if (type.signed) { value = BigInt.asIntN(node.size * 8, value); }
+            else { value = BigInt.asUintN(node.size * 8, value); }
+            normalized[value.toString()] = label;
+        }
+        return normalized;
+    }
+
+    private async getTargetByteOrder(): Promise<'little' | 'big'> {
+        if (this.targetByteOrder) { return this.targetByteOrder; }
+        const [result] = await this.runGdbMi([this.miConsoleCommand('show endian')]);
+        const match = result.console.match(/\b(little|big) endian\b/);
+        if (result.cls !== 'done' || !match) {
+            throw new GdbResolveFailure('parse_failed', 'Cannot determine target byte order from GDB');
+        }
+        if (match[1] === 'big') { this.targetByteOrder = 'big'; }
+        else { this.targetByteOrder = 'little'; }
+        return this.targetByteOrder;
+    }
+
+    private async attachScalarTypes(root: WatchNode): Promise<void> {
+        // ptype unrolls typedefs; sizeof is target-specific. Neither reads target RAM.
+        // GDB contract: https://sourceware.org/gdb/current/onlinedocs/gdb.html/Symbols.html
+        // This also works with ARM GDB builds that do not include Python scripting.
+        const byteOrder = await this.getTargetByteOrder();
+        const candidates = new Map<string, WatchNode[]>();
+        const collect = (node: WatchNode): void => {
+            node.byteOrder = byteOrder;
+            const directFloat = floatingType(node.typeName);
+            if (directFloat) {
+                node.floatType = directFloat;
+                node.scalarType = { kind: directFloat };
+            } else if ((node.children.length === 0 || this.isPointerType(node.typeName)) &&
+                !node.typeName.includes('[') &&
+                !/^(?:struct|class|union)\b/.test(normalizeScalarTypeName(node.typeName))) {
+                const key = `${node.typeName}:${node.size}`;
+                const group = candidates.get(key) || [];
+                group.push(node);
+                candidates.set(key, group);
+            }
+            for (const child of node.children) { collect(child); }
+        };
+        collect(root);
+        if (candidates.size === 0) { return; }
+
+        const groups = [...candidates.values()];
+        const commands: string[] = [];
+        for (const group of groups) {
+            commands.push(this.miConsoleCommand(`ptype /r (${group[0].expression})`));
+            commands.push(this.miEvaluateExpression(`sizeof(${group[0].expression})`));
+        }
+        const results = await this.runGdbMi(commands);
+        const signedGroups: Array<{ nodes: WatchNode[]; kind: 'integer' | 'enum' }> = [];
+        for (let i = 0; i < groups.length; i++) {
+            const result = results[i * 2];
+            const sizeResult = results[i * 2 + 1];
+            if (!result || result.cls !== 'done' || sizeResult.cls !== 'done') { continue; }
+            const type = scalarTypeFromName(this.parseSimpleType(result.console));
+            const size = this.parseIntegerFromMiValue(sizeResult.value);
+            if (!type || size === null || ![1, 2, 4, 8].includes(size)) { continue; }
+            for (const node of groups[i]) {
+                node.scalarType = type;
+                node.size = size;
+                if (type.kind === 'float' || type.kind === 'double') { node.floatType = type.kind; }
+                if (type.kind === 'enum') { node.enumValueNames = this.parseEnumMap(result.console) ?? undefined; }
+                if (node.pointerCompositePending) { node.pointerCompositePending = false; }
+            }
+            if (type.kind === 'integer' || type.kind === 'enum') {
+                signedGroups.push({ nodes: groups[i], kind: type.kind });
+            }
+        }
+        if (signedGroups.length === 0) { return; }
+        // Cast constants to the actual expression's type, including scoped enums and
+        // compiler-dependent char signedness. __typeof__ is unevaluated: no RAM read.
+        const signedResults = await this.runGdbMi(signedGroups.map(group => {
+            const type = `__typeof__(${group.nodes[0].expression})`;
+            return this.miEvaluateExpression(`((${type})-1) < ((${type})0)`);
+        }));
+        for (let i = 0; i < signedGroups.length; i++) {
+            const result = signedResults[i];
+            if (result.cls !== 'done' || !/^(?:0|1|true|false)$/.test(result.value)) {
+                throw new GdbResolveFailure('parse_failed',
+                    `Cannot determine signedness of ${signedGroups[i].nodes[0].typeName}`);
+            }
+            const type: ScalarType = {
+                kind: signedGroups[i].kind, signed: result.value === '1' || result.value === 'true',
+            };
+            for (const node of signedGroups[i].nodes) {
+                node.scalarType = type;
+                if (node.enumValueNames) { node.enumValueNames = this.normalizeEnumMap(node, node.enumValueNames); }
+            }
         }
     }
 
@@ -1209,7 +1337,7 @@ export class GdbSymbolResolver {
         if (entries.length === 0) { return null; }
 
         const result: Record<string, string> = {};
-        let currentValue = -1;
+        let currentValue = -1n;
 
         for (const entry of entries) {
             const m = entry.match(/^([A-Za-z_]\w*(?:::\w+)*)\s*(?:=\s*(.+))?$/);
@@ -1217,22 +1345,23 @@ export class GdbSymbolResolver {
             const name = m[1];
             const explicit = m[2]?.trim();
 
-            let value: number | null;
+            let value: bigint | null;
             if (explicit) {
                 value = this.parseEnumValueLiteral(explicit);
                 if (value === null) { continue; }
             } else {
-                value = currentValue + 1;
+                value = currentValue + 1n;
             }
 
             currentValue = value;
             result[value.toString()] = name;
         }
 
-        return Object.keys(result).length > 0 ? result : null;
+        if (Object.keys(result).length > 0) { return result; }
+        return null;
     }
 
-    private parseEnumValueLiteral(expr: string): number | null {
+    private parseEnumValueLiteral(expr: string): bigint | null {
         // remove wrapping parentheses and suffixes like U/UL/LL
         let s = expr.trim();
         while (s.startsWith('(') && s.endsWith(')')) {
@@ -1240,11 +1369,10 @@ export class GdbSymbolResolver {
         }
         s = s.replace(/([uUlL]+)$/g, '');
         if (/^-?0x[0-9a-fA-F]+$/.test(s)) {
-            return parseInt(s, 16);
+            if (s.startsWith('-')) { return -BigInt(s.slice(1)); }
+            return BigInt(s);
         }
-        if (/^-?\d+$/.test(s)) {
-            return parseInt(s, 10);
-        }
+        if (/^-?\d+$/.test(s)) { return BigInt(s); }
         return null;
     }
 
@@ -1281,7 +1409,8 @@ export class GdbSymbolResolver {
                 this.miEvaluateExpression(expression),
             ]);
             if (res.cls === 'error') { return null; }
-            return res.value ? res.value.trim() : null;
+            if (res.value) { return res.value.trim(); }
+            return null;
         } catch {
             return null;
         }
@@ -1334,7 +1463,7 @@ export class GdbSymbolResolver {
     }
 
     private isPointerType(typeName: string): boolean {
-        return this.normalizeTypeName(typeName).includes('*');
+        return scalarTypeFromName(typeName)?.kind === 'pointer';
     }
 
     private isScalarPointeeType(typeName: string): boolean {

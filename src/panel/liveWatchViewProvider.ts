@@ -3,7 +3,7 @@ import { LiveWatchService, ServiceEvent } from '../service/liveWatchService';
 import { DisplayFormat } from '../model/watchNode';
 
 /**
- * Provides the WebView-based Live Watch panel in the bottom panel area.
+ * Provides the WebView-based Live Watch sidebar.
  */
 export class LiveWatchViewProvider implements vscode.WebviewViewProvider {
     public static readonly viewType = 'livewatch.watchView';
@@ -52,7 +52,7 @@ export class LiveWatchViewProvider implements vscode.WebviewViewProvider {
         setTimeout(() => this.sendFullState(), 100);
 
         // Auto-connect on first open
-        this.service.tryConnect();
+        void this.service.autoConnect();
     }
 
     // ── Message handling ───────────────────────────────────────
@@ -81,7 +81,7 @@ export class LiveWatchViewProvider implements vscode.WebviewViewProvider {
                 this.service.clearAll();
                 break;
             case 'connect':
-                this.service.tryConnect(false);
+                void this.service.tryConnect(false);
                 break;
             case 'refreshSymbols':
                 this.service.refreshSymbols();
@@ -166,7 +166,7 @@ export class LiveWatchViewProvider implements vscode.WebviewViewProvider {
     <!-- Toolbar -->
     <div class="toolbar">
         <div class="toolbar-left">
-            <button id="btn-connect" class="toolbar-btn" title="Connect to OpenOCD">
+            <button id="btn-connect" class="toolbar-btn" title="Connect to an already-running OpenOCD server" aria-label="Connect to OpenOCD">
                 <span class="status-dot disconnected"></span>
                 <span>Connect</span>
             </button>

@@ -232,6 +232,7 @@
             if (a.typeName !== b.typeName) { return false; }
             if (a.address !== b.address) { return false; }
             if (a.hasChildren !== b.hasChildren) { return false; }
+            if (a.editable !== b.editable) { return false; }
             if (a.expanded !== b.expanded) { return false; }
         }
 
@@ -300,7 +301,8 @@
     }
 
     function handleAddWatchResult(msg) {
-        const reqId = typeof msg.reqId === 'number' ? msg.reqId : null;
+        let reqId = null;
+        if (typeof msg.reqId === 'number') { reqId = msg.reqId; }
         if (reqId !== null && activeAddReqId !== reqId) {
             return;
         }
@@ -342,11 +344,14 @@
     function renderToolbar() {
         const dot = btnConnect.querySelector('.status-dot');
         dot.className = 'status-dot ' + connectionState;
-
+        btnConnect.disabled = connectionState !== 'disconnected';
+        btnPause.disabled = connectionState !== 'connected';
         const label = btnConnect.querySelector('span:last-child');
+
         if (connectionState === 'connected') {
             label.textContent = 'Connected';
             statusText.textContent = 'Connected';
+            if (paused) { statusText.textContent = 'Paused'; }
         } else if (connectionState === 'connecting') {
             label.textContent = 'Connecting...';
             statusText.textContent = 'Connecting...';
@@ -355,7 +360,8 @@
             statusText.textContent = 'Disconnected';
         }
 
-        btnPauseLabel.textContent = paused ? 'Resume' : 'Pause';
+        btnPauseLabel.textContent = 'Pause';
+        if (paused) { btnPauseLabel.textContent = 'Resume'; }
     }
 
     function renderTable() {
@@ -431,9 +437,11 @@
         // toggle arrow
         const toggle = document.createElement('span');
         const isLeaf = !row.hasChildren;
-        toggle.className = 'toggle' + (isLeaf ? ' leaf' : '');
+        toggle.className = 'toggle';
+        if (isLeaf) { toggle.classList.add('leaf'); }
         if (!isLeaf) {
-            toggle.textContent = row.expanded ? '\u25BE' : '\u25B8';
+            toggle.textContent = '\u25B8';
+            if (row.expanded) { toggle.textContent = '\u25BE'; }
             toggle.addEventListener('click', (e) => {
                 e.stopPropagation();
                 vscode.postMessage({ type: 'toggleExpand', nodeId: row.id });
@@ -457,7 +465,7 @@
             valTd.innerHTML = '<span class="error-value">' + escapeHtml(row.error) + '</span>';
         } else {
             valTd.textContent = row.value || '';
-            if (isLeaf) {
+            if (row.editable ?? isLeaf) {
                 valTd.classList.add('editable');
                 valTd.addEventListener('dblclick', () => {
                     const current = getRowById(row.id) || row;
@@ -562,7 +570,8 @@
         const input = document.createElement('input');
         input.type = 'text';
         input.className = 'value-input';
-        input.value = row.value || '';
+        const initialValue = row.editValue ?? row.value ?? '';
+        input.value = initialValue;
         cell.textContent = '';
         cell.appendChild(input);
         input.focus();
@@ -573,7 +582,7 @@
             if (done) { return; }
             done = true;
             const v = input.value.trim();
-            if (commitWrite && v && v !== row.value) {
+            if (commitWrite && v && v !== initialValue) {
                 vscode.postMessage({ type: 'writeValue', nodeId: row.id, value: v });
             }
             isValueEditing = false;
