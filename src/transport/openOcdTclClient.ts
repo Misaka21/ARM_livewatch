@@ -81,6 +81,11 @@ export class OpenOcdTclClient {
             socket.setTimeout(3000);
 
             socket.on('connect', () => {
+                if (this.socket !== socket) {
+                    socket.destroy();
+                    safeReject(new Error('Connection cancelled'));
+                    return;
+                }
                 this.connected = true;
                 this.commandStyle = 'unknown';
                 socket.setTimeout(0);
@@ -88,6 +93,7 @@ export class OpenOcdTclClient {
             });
 
             socket.on('data', (data: string) => {
+                if (this.socket !== socket) { return; }
                 this.recvBuffer += data;
                 let eom = this.recvBuffer.indexOf('\x1a');
                 while (eom !== -1) {
@@ -99,6 +105,7 @@ export class OpenOcdTclClient {
             });
 
             socket.on('error', (err) => {
+                if (this.socket !== socket) { safeReject(err); return; }
                 this.connected = false;
                 if (this.pendingReject) {
                     this.rejectPendingCommand(err);
@@ -107,6 +114,10 @@ export class OpenOcdTclClient {
             });
 
             socket.on('close', () => {
+                if (this.socket !== socket) {
+                    safeReject(new Error('Connection cancelled'));
+                    return;
+                }
                 this.connected = false;
                 this.socket = null;
                 if (this.pendingReject) {
@@ -118,6 +129,7 @@ export class OpenOcdTclClient {
                 }
                 this.commandQueue = [];
                 this.busy = false;
+                safeReject(new Error('Connection closed'));
             });
 
             socket.on('timeout', () => {
@@ -246,9 +258,8 @@ export class OpenOcdTclClient {
         this.pendingResolve = item.resolve;
         this.pendingReject = item.reject;
         this.pendingTimer = setTimeout(() => {
-            const message = this.pendingCommand
-                ? `OpenOCD command timed out after ${OpenOcdTclClient.COMMAND_TIMEOUT_MS} ms: ${this.pendingCommand}`
-                : `OpenOCD command timed out after ${OpenOcdTclClient.COMMAND_TIMEOUT_MS} ms`;
+            let message = `OpenOCD command timed out after ${OpenOcdTclClient.COMMAND_TIMEOUT_MS} ms`;
+            if (this.pendingCommand) { message += `: ${this.pendingCommand}`; }
             this.rejectPendingCommand(new Error(message));
             this.disconnect();
         }, OpenOcdTclClient.COMMAND_TIMEOUT_MS);
@@ -399,10 +410,12 @@ export class OpenOcdTclClient {
             if (requestCount <= 0) { return []; }
             const normalizedRequestAddr = requestAddress >>> 0;
             if (firstLineAddr === null || firstLineAddr !== normalizedRequestAddr) {
+                let actualAddress = 'none';
+                if (firstLineAddr !== null) { actualAddress = `0x${firstLineAddr.toString(16)}`; }
                 throw new Error(
                     `Unexpected OpenOCD read start address ` +
                     `(expected 0x${normalizedRequestAddr.toString(16)}, ` +
-                    `got ${firstLineAddr === null ? 'none' : `0x${firstLineAddr.toString(16)}`}). ` +
+                    `got ${actualAddress}). ` +
                     `Raw: ${response.trim()}`
                 );
             }

@@ -8,7 +8,10 @@ import {
     createWatchNode,
     flattenTree,
     formatValue,
-    parseWriteValue,
+    parseWriteWords,
+    isWideScalar,
+    getScalarType,
+    scalarTypeFromName,
     ViewRow,
 } from '../model/watchNode';
 
@@ -49,6 +52,9 @@ export class LiveWatchService implements vscode.Disposable {
     private paused: boolean = false;
     private polling: boolean = false;
     private connectionState: ConnectionState = 'disconnected';
+    private manuallyStopped: boolean = false;
+    private connectionGeneration: number = 0;
+    private connectionAttempt: Promise<void> | null = null;
     private readFailureBackoff = new Map<string, { address: number; failures: number; nextRetryAt: number }>();
     private listeners: ((event: ServiceEvent) => void)[] = [];
     private context: vscode.ExtensionContext;
@@ -146,28 +152,68 @@ export class LiveWatchService implements vscode.Disposable {
 
     // ── Connection ─────────────────────────────────────────────
 
+    async startWatching(): Promise<void> {
+        if (this.disposed) { return; }
+        if (this.paused) { this.togglePause(); }
+        await this.tryConnect(false);
+    }
+
+    stopWatching(): void {
+        this.disconnect();
+    }
+
+    async autoConnect(): Promise<void> {
+        if (this.disposed || this.manuallyStopped) { return; }
+        await this.tryConnect();
+    }
+
     async connect(): Promise<void> {
+        if (this.disposed) { return; }
+        this.manuallyStopped = false;
+        const generation = this.connectionGeneration;
+        // Serialize attempts so a late socket close cannot tear down a newer session.
+        if (this.connectionAttempt) {
+            await this.connectionAttempt.catch(() => undefined);
+            if (!this.isCurrentConnection(generation)) { return; }
+        }
         if (this.connectionState === 'connected' || this.connectionState === 'connecting') { return; }
+        const attempt = this.connectOnce(generation);
+        this.connectionAttempt = attempt;
+        try {
+            await attempt;
+        } finally {
+            if (this.connectionAttempt === attempt) { this.connectionAttempt = null; }
+        }
+    }
+
+    private isCurrentConnection(generation: number): boolean {
+        return !this.disposed && !this.manuallyStopped && generation === this.connectionGeneration;
+    }
+
+    private async connectOnce(generation: number): Promise<void> {
         this.stopReconnectLoop();
         this.connectionState = 'connecting';
         this.emitConnection();
 
         try {
             await this.ocd.connect();
+            if (!this.isCurrentConnection(generation)) { return; }
             this.connectionState = 'connected';
             this.emitConnection();
             this.stopReconnectLoop();
 
             // Restore saved watches
-            if (this.savedVariables.length > 0 && this.watchList.length === 0) {
-                for (const name of this.savedVariables) {
+            for (const name of this.savedVariables) {
+                if (!this.isCurrentConnection(generation)) { return; }
+                if (!this.watchList.some(node => node.name === name)) {
                     await this.addWatch(name, false);
                 }
-                this.savedVariables = [];
             }
-
+            if (!this.isCurrentConnection(generation)) { return; }
+            this.savedVariables = [];
             this.startPolling();
         } catch (err: any) {
+            if (!this.isCurrentConnection(generation)) { return; }
             this.connectionState = 'disconnected';
             this.emitConnection();
             this.scheduleReconnect();
@@ -180,7 +226,9 @@ export class LiveWatchService implements vscode.Disposable {
             await this.connect();
         } catch (err: any) {
             if (!silent) {
-                const message = err instanceof Error ? err.message : String(err);
+                let message: string;
+                if (err instanceof Error) { message = err.message; }
+                else { message = String(err); }
                 this.emit({
                     type: 'error',
                     errorCode: 'connect_failed',
@@ -191,11 +239,13 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     disconnect(): void {
+        this.manuallyStopped = true;
+        this.connectionGeneration++;
+        this.stopReconnectLoop();
         this.stopPolling();
         this.ocd.disconnect();
         this.connectionState = 'disconnected';
         this.emitConnection();
-        this.scheduleReconnect();
     }
 
     getConnectionState(): ConnectionState {
@@ -241,7 +291,8 @@ export class LiveWatchService implements vscode.Disposable {
                         await this.hydratePointerDerefLayouts(node);
                         await this.resolveRuntimePointerChainAddress(node);
                     } catch (err: any) {
-                        addMessage = err instanceof Error ? err.message : String(err);
+                        if (err instanceof Error) { addMessage = err.message; }
+                        else { addMessage = String(err); }
                         node = this.makeErrorWatchNode(name, addMessage, node);
                     }
                 }
@@ -406,7 +457,7 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private isPointerType(typeName: string): boolean {
-        return typeName.replace(/\s+/g, ' ').trim().includes('*');
+        return scalarTypeFromName(typeName)?.kind === 'pointer';
     }
 
     private formatHex(value: number): string {
@@ -675,15 +726,16 @@ export class LiveWatchService implements vscode.Disposable {
     setDisplayFormat(nodeId: string, format: DisplayFormat): void {
         const node = this.findNodeInList(nodeId);
         if (node) {
-            node.displayFormat = format;
-            // Re-format only when we have a trustworthy raw value.
+            // Infer using the previous format before changing the display mode.
             if (!node.hasRawValue) {
                 const inferred = this.inferRawValueFromDisplay(node);
                 if (inferred !== null) {
-                    node.rawValue = inferred;
+                    node.rawValue = inferred[0];
+                    node.rawHighWord = inferred[1];
                     node.hasRawValue = true;
                 }
             }
+            node.displayFormat = format;
             if (node.hasRawValue) {
                 node.value = formatValue(node, node.rawValue);
             }
@@ -691,20 +743,15 @@ export class LiveWatchService implements vscode.Disposable {
         }
     }
 
-    private inferRawValueFromDisplay(node: WatchNode): number | null {
+    private inferRawValueFromDisplay(node: WatchNode): number[] | null {
         const current = (node.value || '').trim();
         if (!current) { return null; }
 
-        // Enum-like display: "Type::Name (181)"
+        // Keep enum decimal values as strings so 64-bit values remain exact.
         const inParen = current.match(/\((-?\d+)\)\s*$/);
-        if (inParen) {
-            const v = parseInt(inParen[1], 10);
-            if (!Number.isNaN(v)) {
-                return v >>> 0;
-            }
-        }
+        if (inParen) { return parseWriteWords(inParen[1], node); }
 
-        return parseWriteValue(current, node.typeName);
+        return parseWriteWords(current, node);
     }
 
     async writeValue(nodeId: string, newValueStr: string): Promise<void> {
@@ -714,22 +761,66 @@ export class LiveWatchService implements vscode.Disposable {
             return;
         }
 
-        const rawValue = parseWriteValue(newValueStr, node.typeName);
-        if (rawValue === null) {
+        const words = parseWriteWords(newValueStr, node);
+        if (words === null) {
             this.emit({ type: 'error', message: `Invalid value: "${newValueStr}" for type ${node.typeName}` });
             return;
         }
 
+        let rawValue = words[0] >>> 0;
+        if (node.size <= 1) { rawValue &= 0xFF; }
+        else if (node.size <= 2) { rawValue &= 0xFFFF; }
         try {
-            if (node.size <= 1) {
-                await this.ocd.writeMemory8(node.address, rawValue);
-            } else if (node.size <= 2) {
-                await this.ocd.writeMemory16(node.address, rawValue);
-            } else {
-                await this.ocd.writeMemory32(node.address, rawValue);
-            }
+            await this.writeScalarMemory(node, words);
+            node.rawValue = rawValue;
+            node.rawHighWord = words[1];
+            node.hasRawValue = true;
+            node.value = formatValue(node, rawValue);
+            node.changed = true;
+            this.emitTree();
         } catch (err: any) {
-            this.emit({ type: 'error', errorCode: 'write_failed', message: `Write failed: ${err.message}` });
+            let detail = '';
+            if (words.length === 2 || node.address % node.size !== 0) {
+                detail = ' (non-atomic multi-part write; memory may be partially updated)';
+            }
+            this.emit({ type: 'error', errorCode: 'write_failed', message: `Write failed: ${err.message}${detail}` });
+        }
+    }
+
+    /**
+     * Write only this scalar's bytes, using target byte order and aligned TCL access units.
+     * OpenOCD mww/mwh/mwb access 32/16/8 bits; they do not encode C signedness or floats.
+     * Protocol: https://www.openocd.org/doc/html/General-Commands.html#Memory-access-commands
+     */
+    private async writeScalarMemory(node: WatchNode, words: number[]): Promise<void> {
+        const little = node.byteOrder !== 'big';
+        const bytes = new DataView(new ArrayBuffer(node.size));
+        if (node.size === 8) {
+            if (little) {
+                bytes.setUint32(0, words[0], true);
+                bytes.setUint32(4, words[1], true);
+            } else {
+                bytes.setUint32(0, words[1], false);
+                bytes.setUint32(4, words[0], false);
+            }
+        } else if (node.size === 4) { bytes.setUint32(0, words[0], little); }
+        else if (node.size === 2) { bytes.setUint16(0, words[0], little); }
+        else { bytes.setUint8(0, words[0]); }
+
+        let offset = 0;
+        while (offset < node.size) {
+            const address = node.address + offset;
+            const remaining = node.size - offset;
+            if (address % 4 === 0 && remaining >= 4) {
+                await this.ocd.writeMemory32(address, bytes.getUint32(offset, little));
+                offset += 4;
+            } else if (address % 2 === 0 && remaining >= 2) {
+                await this.ocd.writeMemory16(address, bytes.getUint16(offset, little));
+                offset += 2;
+            } else {
+                await this.ocd.writeMemory8(address, bytes.getUint8(offset));
+                offset++;
+            }
         }
     }
 
@@ -770,9 +861,11 @@ export class LiveWatchService implements vscode.Disposable {
         if (this.connectionState !== 'connected') { return; }
 
         this.polling = true;
+        const generation = this.connectionGeneration;
         try {
             let anyChanged = false;
             for (const root of this.watchList) {
+                if (!this.isCurrentConnection(generation)) { return; }
                 if (root.error) {
                     const recovered = await this.tryRecoverWatch(root);
                     if (!recovered) { continue; }
@@ -783,14 +876,19 @@ export class LiveWatchService implements vscode.Disposable {
                     anyChanged = true;
                     continue;
                 }
+                if (!this.isCurrentConnection(generation)) { return; }
                 const changed = await this.readNodeValues(root);
                 if (changed) { anyChanged = true; }
             }
+            if (!this.isCurrentConnection(generation)) { return; }
             if (anyChanged) {
                 this.emitTree();
             }
         } catch (err: any) {
-            const message = err instanceof Error ? err.message : String(err);
+            if (!this.isCurrentConnection(generation)) { return; }
+            let message: string;
+            if (err instanceof Error) { message = err.message; }
+            else { message = String(err); }
             const isConnectionIssue =
                 /not connected|connection|econnrefused|timeout|closed/i.test(message);
 
@@ -822,11 +920,13 @@ export class LiveWatchService implements vscode.Disposable {
             return false;
         }
 
-        const wordCount = Math.ceil(node.size / 4);
-        const words = await this.readMemory32WithBackoff(node, node.address, wordCount);
+        const blockBase = Math.floor(node.address / 4) * 4;
+        const wordCount = Math.ceil((node.address - blockBase + node.size) / 4);
+        if (!this.isLikelyRamRange(blockBase, wordCount * 4)) { return false; }
+        const words = await this.readMemory32WithBackoff(node, blockBase, wordCount);
         if (!words || words.length === 0) { return false; }
 
-        const changedDirect = this.applyValues(node, words, node.address);
+        const changedDirect = this.applyValues(node, words, blockBase);
         const changedDeref = await this.updatePointerDerefValues(node);
         return changedDirect || changedDeref;
     }
@@ -853,7 +953,8 @@ export class LiveWatchService implements vscode.Disposable {
             if (!this.isMemoryReadFailureError(err)) {
                 throw err;
             }
-            const failures = prev && prev.address === address ? Math.min(prev.failures + 1, 8) : 1;
+            let failures = 1;
+            if (prev && prev.address === address) { failures = Math.min(prev.failures + 1, 8); }
             const delay = Math.min(
                 LiveWatchService.READ_FAILURE_MAX_BACKOFF_MS,
                 LiveWatchService.READ_FAILURE_BASE_BACKOFF_MS * (1 << (failures - 1)),
@@ -868,7 +969,9 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private isMemoryReadFailureError(err: unknown): boolean {
-        const message = err instanceof Error ? err.message : String(err);
+        let message: string;
+        if (err instanceof Error) { message = err.message; }
+        else { message = String(err); }
         return /failed to read memory|incomplete openocd read response|unexpected openocd read response|remote communication error|target disconnected/i.test(message);
     }
 
@@ -881,7 +984,8 @@ export class LiveWatchService implements vscode.Disposable {
             root.error = undefined;
             return true;
         } catch (err: any) {
-            root.error = err instanceof Error ? err.message : String(err);
+            if (err instanceof Error) { root.error = err.message; }
+            else { root.error = String(err); }
             return false;
         }
     }
@@ -895,15 +999,33 @@ export class LiveWatchService implements vscode.Disposable {
             root.error = undefined;
             return true;
         } catch (err: any) {
-            root.error = err instanceof Error ? err.message : String(err);
+            if (err instanceof Error) { root.error = err.message; }
+            else { root.error = String(err); }
             return false;
         }
     }
 
-    /**
-     * Recursively apply read values to a node tree.
-     * `words` is the full memory block, `blockBase` is the starting address.
-     */
+    /** Extract target-endian bits, including packed fields spanning two TCL read words. */
+    private extractWord(
+        words: number[], byteOffset: number, size: number = 4, byteOrder: 'little' | 'big' = 'little',
+    ): number | undefined {
+        if (byteOffset < 0 || byteOffset + size > words.length * 4) { return undefined; }
+        let value = 0;
+        for (let i = 0; i < size; i++) {
+            const position = byteOffset + i;
+            let sourceShift = (position % 4) * 8;
+            let targetShift = i * 8;
+            if (byteOrder === 'big') {
+                sourceShift = (3 - position % 4) * 8;
+                targetShift = (size - 1 - i) * 8;
+            }
+            const byte = (words[Math.floor(position / 4)] >>> sourceShift) & 0xFF;
+            value |= byte << targetShift;
+        }
+        return value >>> 0;
+    }
+
+    /** Apply a memory block to a node tree; blockBase is the first word's address. */
     private applyValues(node: WatchNode, words: number[], blockBase: number): boolean {
         let anyChanged = false;
 
@@ -915,20 +1037,21 @@ export class LiveWatchService implements vscode.Disposable {
             }
             // Leaf node — extract value from the word array
             const byteOffset = node.address - blockBase;
-            const wordIndex = Math.floor(byteOffset / 4);
-            if (wordIndex >= 0 && wordIndex < words.length) {
-                let rawWord = words[wordIndex];
-
-                // For sub-word types, mask appropriately
-                const intraWordOffset = byteOffset % 4;
-                if (node.size === 1) {
-                    rawWord = (rawWord >>> (intraWordOffset * 8)) & 0xFF;
-                } else if (node.size === 2) {
-                    rawWord = (rawWord >>> (intraWordOffset * 8)) & 0xFFFF;
-                }
-
-                const prevRaw = node.rawValue;
+            let lowOffset = byteOffset;
+            let highOffset = byteOffset + 4;
+            if (isWideScalar(node) && node.byteOrder === 'big') {
+                lowOffset = byteOffset + 4;
+                highOffset = byteOffset;
+            }
+            const rawWord = this.extractWord(words, lowOffset, Math.min(node.size, 4), node.byteOrder);
+            let highWord: number | undefined;
+            if (isWideScalar(node)) {
+                highWord = this.extractWord(words, highOffset, 4, node.byteOrder);
+                if (highWord === undefined) { return false; }
+            }
+            if (rawWord !== undefined) {
                 node.rawValue = rawWord;
+                node.rawHighWord = highWord;
                 node.hasRawValue = true;
                 const newValue = formatValue(node, rawWord);
 
@@ -942,12 +1065,11 @@ export class LiveWatchService implements vscode.Disposable {
             }
         } else {
             // Pointer parent with synthetic deref child should still show its own pointer value.
-            const isPointerParent = node.typeName.includes('*');
+            const isPointerParent = getScalarType(node)?.kind === 'pointer';
             if (isPointerParent && node.size > 0 && node.address > 0) {
                 const byteOffset = node.address - blockBase;
-                const wordIndex = Math.floor(byteOffset / 4);
-                if (wordIndex >= 0 && wordIndex < words.length) {
-                    const rawWord = words[wordIndex] >>> 0;
+                const rawWord = this.extractWord(words, byteOffset, node.size, node.byteOrder);
+                if (rawWord !== undefined) {
                     node.rawValue = rawWord;
                     node.hasRawValue = true;
                     const newValue = formatValue(node, rawWord);
@@ -1017,13 +1139,15 @@ export class LiveWatchService implements vscode.Disposable {
                 return targetNode.changed;
             }
 
-            const wordCount = Math.ceil(targetNode.size / 4);
-            const words = await this.readMemory32WithBackoff(targetNode, pointerValue, wordCount);
+            const blockBase = Math.floor(pointerValue / 4) * 4;
+            const wordCount = Math.ceil((pointerValue - blockBase + targetNode.size) / 4);
+            if (!this.isLikelyRamRange(blockBase, wordCount * 4)) { return false; }
+            const words = await this.readMemory32WithBackoff(targetNode, blockBase, wordCount);
             if (!words || words.length === 0) {
                 return false;
             }
 
-            const changedDirect = this.applyValues(targetNode, words, pointerValue);
+            const changedDirect = this.applyValues(targetNode, words, blockBase);
             const changedDeref = await this.updatePointerDerefValues(targetNode);
             targetNode.changed = changedDirect || changedDeref || targetNode.address !== prevAddress;
             return targetNode.changed;
@@ -1033,25 +1157,15 @@ export class LiveWatchService implements vscode.Disposable {
             return this.clearPointerTargetValues(targetNode);
         }
 
-        const wordCount = Math.ceil(targetNode.size / 4);
-        const words = await this.readMemory32WithBackoff(targetNode, pointerValue, wordCount);
-        if (!words || words.length === 0) {
-            return false;
-        }
-
-        let rawWord = words[0] >>> 0;
-        if (targetNode.size === 1) {
-            rawWord = rawWord & 0xFF;
-        } else if (targetNode.size === 2) {
-            rawWord = rawWord & 0xFFFF;
-        }
+        const blockBase = Math.floor(pointerValue / 4) * 4;
+        const wordCount = Math.ceil((pointerValue - blockBase + targetNode.size) / 4);
+        if (!this.isLikelyRamRange(blockBase, wordCount * 4)) { return false; }
+        const words = await this.readMemory32WithBackoff(targetNode, blockBase, wordCount);
+        if (!words || words.length === 0) { return false; }
 
         targetNode.address = pointerValue;
-        targetNode.rawValue = rawWord;
-        targetNode.hasRawValue = true;
-        const newValue = formatValue(targetNode, rawWord);
-        targetNode.changed = newValue !== prevValue || targetNode.address !== prevAddress || prevValue === '';
-        targetNode.value = newValue;
+        const changed = this.applyValues(targetNode, words, blockBase);
+        targetNode.changed = changed || targetNode.address !== prevAddress || prevValue === '';
         return targetNode.changed;
     }
 
@@ -1099,7 +1213,9 @@ export class LiveWatchService implements vscode.Disposable {
 
     private configureRamRegions(config: vscode.WorkspaceConfiguration, emitWarning: boolean): void {
         const rawEntries = config.get<unknown[]>('ramRegions', []);
-        const { regions, invalidEntries } = this.parseRamRegions(Array.isArray(rawEntries) ? rawEntries : []);
+        let entries: readonly unknown[] = [];
+        if (Array.isArray(rawEntries)) { entries = rawEntries; }
+        const { regions, invalidEntries } = this.parseRamRegions(entries);
         this.ramRegions = regions;
 
         if (emitWarning && invalidEntries.length > 0) {
@@ -1155,10 +1271,11 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private parseAddressLiteral(value: string): number | null {
-        const parsed = value.startsWith('0x') || value.startsWith('0X')
-            ? parseInt(value, 16)
-            : parseInt(value, 10);
-        return Number.isFinite(parsed) ? (parsed >>> 0) : null;
+        let parsed: number;
+        if (value.startsWith('0x') || value.startsWith('0X')) { parsed = parseInt(value, 16); }
+        else { parsed = parseInt(value, 10); }
+        if (Number.isFinite(parsed)) { return parsed >>> 0; }
+        return null;
     }
 
     // ── Current state ──────────────────────────────────────────
@@ -1168,7 +1285,7 @@ export class LiveWatchService implements vscode.Disposable {
     }
 
     private scheduleReconnect(): void {
-        if (this.disposed) { return; }
+        if (this.disposed || this.manuallyStopped) { return; }
         if (this.connectionState === 'connected' || this.connectionState === 'connecting') { return; }
         if (this.reconnectTimer || this.reconnectInFlight) { return; }
 
@@ -1177,16 +1294,17 @@ export class LiveWatchService implements vscode.Disposable {
 
         this.reconnectTimer = setTimeout(async () => {
             this.reconnectTimer = null;
-            if (this.disposed || this.connectionState === 'connected' || this.connectionState === 'connecting') {
+            if (this.disposed || this.manuallyStopped ||
+                this.connectionState === 'connected' || this.connectionState === 'connecting') {
                 return;
             }
 
             this.reconnectInFlight = true;
             try {
-                await this.tryConnect(true);
+                await this.autoConnect();
             } finally {
                 this.reconnectInFlight = false;
-                if (!this.disposed && this.connectionState === 'disconnected') {
+                if (!this.disposed && !this.manuallyStopped && this.connectionState === 'disconnected') {
                     this.scheduleReconnect();
                 }
             }
